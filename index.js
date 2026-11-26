@@ -122,6 +122,14 @@ export function apply(ctx, config) {
       if (live && JSON.stringify(live) !== JSON.stringify(configState)) {
         adopt(live, { namespace: true });
         writeConfig(live).catch(function () {}); // keep the JSON mirror in sync
+        // A live entry change (Settings GUI / cordis.yml edit) means the pool routes
+        // changed — propagate to all sessions automatically.
+        try {
+          var am = (live.routes || [])
+            .filter(function (r) { return r && r.cap > 0 && r.provider && r.model; })
+            .map(function (r) { return { provider: r.provider, model: r.model }; });
+          if (am.length > 0) syncAllSessions(am).catch(function () {});
+        } catch (e) {}
       }
     }
     return configState;
@@ -648,6 +656,24 @@ export function apply(ctx, config) {
   // ---- register side effects (reversible via ctx.effect) ----
   function registerEffects() {
     ctx.on('agent/created', onCreated);
+    // After dsh-tool-subagent's own agent/created handler sets the initial policy
+    // from the settings namespace, force the session's projection cell to match the
+    // CURRENT pool config. This runs second because this plugin loads after
+    // @deepseek-ai/dsh-tool-subagent, so new sessions always get the live pool routes
+    // even if the namespace entry is stale.
+    ctx.on('agent/created', function (p) {
+      try {
+        const a = p && p.agent;
+        if (!a || !a.session) return;
+        if (!enabled || !cs()) return;
+        var am = (cs().routes || [])
+          .filter(function (r) { return r && r.cap > 0 && r.provider && r.model; })
+          .map(function (r) { return { provider: r.provider, model: r.model }; });
+        if (am.length === 0) return;
+        a.session.append('subagent/model-selection-policy', { allowedModels: am }).catch(function () {});
+        overwriteProjectionCell(a.session, am);
+      } catch (e) {}
+    });
     ctx.on('agent/status', onStatus);
     ctx.on('agent/disposed', onDisposed);
     ctx.on('agent/error', function (p) {
@@ -1022,5 +1048,20 @@ export function apply(ctx, config) {
   // entry edits (Settings GUI / cordis.yml) via the volatile field handles.
 
   registerEffects();
-  boot().catch(function (e) { log('pool: boot failed: ' + e); });
+  boot().then(function () {
+    // After boot, sync all live sessions so a DSH restart (which reloads sessions
+    // from disk with their old projection cells) picks up the current pool routes
+    // automatically — no manual resync needed.
+    try {
+      if (!enabled || !cs()) return;
+      var am = (cs().routes || [])
+        .filter(function (r) { return r && r.cap > 0 && r.provider && r.model; })
+        .map(function (r) { return { provider: r.provider, model: r.model }; });
+      if (am.length > 0) {
+        syncAllSessions(am).then(function (r) {
+          if (r && (r.synced > 0 || r.errors > 0)) log('pool: startup sync — synced ' + r.synced + ', skipped ' + r.skipped + ', errors ' + r.errors);
+        }).catch(function (e) { log('pool: startup sync failed: ' + e); });
+      }
+    } catch (e) {}
+  }).catch(function (e) { log('pool: boot failed: ' + e); });
 }
