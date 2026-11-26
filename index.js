@@ -928,6 +928,29 @@ export function apply(ctx, config) {
       }
     });
 
+    // POST /subagent-pool/sync-all — sync ALL live, agent-available, non-archived sessions
+    // with the current pool routes. Use after a restart or when sessions have stale policies.
+    webServer.register({
+      name: 'pool-sync-all',
+      kind: 'exact',
+      path: '/subagent-pool/sync-all',
+      handler: async function (req, res) {
+        if (req.method !== 'POST') { send(res, 200, { ok: false, error: 'POST required' }); return; }
+        try {
+          var cfg = cs();
+          if (!cfg) { send(res, 200, { ok: false, error: 'pool not configured' }); return; }
+          var allowedModels = cfg.routes
+            .filter(function (r) { return r.cap > 0; })
+            .map(function (r) { return { provider: r.provider, model: r.model }; });
+          if (allowedModels.length === 0) { send(res, 200, { ok: false, error: 'no active routes' }); return; }
+          var result = await syncAllSessions(allowedModels);
+          send(res, 200, { ok: true, allowedModels, sync: result });
+        } catch (e) {
+          send(res, 200, { ok: false, error: 'sync-all failed: ' + (e && e.message ? e.message : String(e)) });
+        }
+      }
+    });
+
     // GET /subagent-pool/configure?config=BASE64
     webServer.register({
       name: 'pool-configure',
