@@ -171,11 +171,9 @@ export function apply(ctx, config) {
     for (var i = 0; i < list.length; i++) {
       var session = list[i];
       if (!session || !session.id) { skipped++; continue; }
-      // Only sync sessions that have a live agent attached (agentAvailable === true)
-      // and are not archived.
-      var agentAvailable = false;
-      try { agentAvailable = !!(agents && agents.get(session.id) && agents.get(session.id).session === session); } catch (e) {}
-      if (!agentAvailable) { skipped++; continue; }
+      // Skip archived sessions. Sync ALL others — even without a live agent attached,
+      // overwriting the projection cell is harmless and ensures the policy is correct
+      // when the agent is later created/attached.
       if (archivedIds.indexOf(session.id) !== -1) { skipped++; continue; }
       try {
         // 1. Append the event (works for sessions with null policy — new sessions).
