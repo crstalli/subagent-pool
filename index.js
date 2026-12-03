@@ -689,6 +689,38 @@ export function apply(ctx, config) {
         });
     });
 
+    // Model-facing tool: pool_status — shows current pool routes, caps, running counts,
+    // and queue depth. Lets agents see the live pool config via tool call (not just REST).
+    try {
+      ctx.tools.register({
+        name: 'pool_status',
+        description: 'Show the subagent pool status: configured routes with caps, currently running subagents per route, total running vs cap, and queue depth. Call with no arguments to see what subagent models are available and how busy each is.',
+        parameters: {},
+        execute: function () {
+          if (!enabled || !cs()) return 'Subagent pool is disabled or not configured.';
+          const c = counts();
+          const lines = [];
+          lines.push('Subagent pool: enabled, total cap ' + effCap() + (cs().totalCapAuto === true ? ' (auto = sum of route caps)' : '') + ', running ' + c.totalRunning + ', queued ' + queue.length);
+          lines.push('');
+          lines.push('Routes (provider/model — cap, running, tier, best for):');
+          for (let i = 0; i < cs().routes.length; i++) {
+            const r = cs().routes[i];
+            const key = r.provider + '/' + r.model;
+            const rc = c.byRoute[key] ? c.byRoute[key].running : 0;
+            const p = r.profile || {};
+            const parts = ['  ' + key + ' — cap ' + r.cap + ', running ' + rc];
+            if (r.tier) parts.push('tier=' + r.tier);
+            if (p.bestFor) parts.push('best for: ' + p.bestFor);
+            if (r.maxThinking) parts.push('max thinking: ' + r.maxThinking);
+            lines.push(parts.join(' | '));
+          }
+          return lines.join('\n');
+        }
+      });
+    } catch (e) {
+      log('pool: pool_status tool registration failed: ' + e);
+    }
+
     if (systemPrompt) {
       systemPrompt.section({
         name: 'subagent-pool',
