@@ -1066,6 +1066,26 @@ export function apply(ctx, config) {
 
   ctx.inject(['sessionProjections'], (scope) => {
     sessionProjections = scope.sessionProjections;
+    // Patch the subagentModelSelectionPolicy projection to be last-write-wins instead of
+    // first-write-wins. DSH core's apply() ignores events once policy !== null, which means
+    // appending a new policy event to an existing session has no effect — and on session
+    // reload from disk, the projection replays the OLD event and the stale policy returns.
+    // By replacing apply() with last-write-wins, appending a new event updates the cell
+    // immediately AND on reload the latest event wins. This makes syncAllSessions durable.
+    try {
+      const reg = sessionProjections.registrations && sessionProjections.registrations.get('subagentModelSelectionPolicy');
+      if (reg && reg.def && typeof reg.def.apply === 'function') {
+        reg.def.apply = function (policy, event) {
+          if (event.type !== 'subagent/model-selection-policy') return policy;
+          const am = event.data && event.data.allowedModels;
+          if (!Array.isArray(am) || am.length === 0) return policy;
+          return am.map(function (r) { return { provider: r.provider, model: r.model }; });
+        };
+        log('pool: patched subagentModelSelectionPolicy projection to last-write-wins');
+      }
+    } catch (e) {
+      log('pool: projection patch failed: ' + e);
+    }
   });
 
   ctx.inject(['systemPrompt'], (scope) => {
