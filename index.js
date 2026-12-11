@@ -6,7 +6,7 @@ import { resolve as pathResolve } from 'node:path';
 import Schema from '@deepseek-ai/schemastery';
 
 export const name = 'subagent-pool';
-export const inject = ['webServer'];
+export const inject = ['webServer', 'tools'];
 
 // Declared Config schema: this makes the `subagent-pool` loader entry a
 // *configurable plugin entry* (docs/user/develop/basic/config.md). The entry
@@ -692,8 +692,7 @@ export function apply(ctx, config) {
     // Model-facing tool: pool_status — shows current pool routes, caps, running counts,
     // and queue depth. Lets agents see the live pool config via tool call (not just REST).
     try {
-      if (!tools) throw new Error('tools service not injected');
-      tools.register({
+      ctx.tools.register({
         name: 'pool_status',
         description: 'Show the subagent pool status: configured routes with caps, currently running subagents per route, total running vs cap, and queue depth. Call with no arguments to see what subagent models are available and how busy each is.',
         parameters: {},
@@ -1047,11 +1046,6 @@ export function apply(ctx, config) {
   }
 
   // ---- register everything via scoped inject ----
-
-  let tools = null;
-  ctx.inject(['tools'], (scope) => {
-    tools = scope.tools;
-  });
 
   ctx.inject(['settings'], (scope) => {
     settings = scope.settings;
