@@ -696,6 +696,11 @@ export function apply(ctx, config) {
         name: 'pool_status',
         description: 'Show the subagent pool status: configured routes with caps, currently running subagents per route, total running vs cap, and queue depth. Call with no arguments to see what subagent models are available and how busy each is.',
         parameters: {},
+        // DSH 0.2.2 requires a canonical output declaration (same pattern as dsh-sim-records).
+        output: {
+          schema: { type: 'string' },
+          render: function (_args, value) { return [{ type: 'text', text: String(value) }]; }
+        },
         execute: function () {
           if (!enabled || !cs()) return 'Subagent pool is disabled or not configured.';
           const c = counts();
