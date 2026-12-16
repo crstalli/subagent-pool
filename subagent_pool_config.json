@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "enabled": true,
   "totalCap": 2,
   "queueMaxWaitSec": 300,
@@ -35,5 +35,9 @@
         "notes": "DeepSeek V4.1 Flash"
       }
     }
-  ]
+  ],
+  "autoSyncEnabled": false,
+  "autoSyncIntervalSec": 300,
+  "autoSyncFilterRemoved": true,
+  "autoSyncAddNew": false
 }
