@@ -44,23 +44,30 @@ export const Config = Schema.object({
   totalCapAuto: Schema.boolean().default(false).volatile(),
   queueMaxWaitSec: Schema.number().min(0).default(300).volatile(),
   queueMaxLen: Schema.natural().default(20).volatile(),
-  routes: Schema.array(RouteSchema).default([]).volatile()
+  routes: Schema.array(RouteSchema).default([]).volatile(),
+  // Auto-sync options
+  autoSyncEnabled: Schema.boolean().default(false).volatile(),
+  autoSyncIntervalSec: Schema.number().min(60).default(300).volatile(),
+  autoSyncFilterRemoved: Schema.boolean().default(true).volatile(),
+  autoSyncAddNew: Schema.boolean().default(false).volatile()
 });
 
 export function apply(ctx, config) {
   // ---- log helper ----
   const log = function (m) { try { console.log(m); } catch (e) {} };
 
-  // Config path: relative to plugin install directory for portability
-  // In ESM, use import.meta.url to resolve __dirname equivalent
-  const __dirname = pathResolve(new URL('.', import.meta.url).pathname);
-  const CONFIG_PATH = pathResolve(__dirname, 'subagent_pool_config.json');
+  // Config path: try profile-level storage first (new), fall back to plugin dir (legacy)
+  let CONFIG_PATH = null; // Will be set after ctx.get('profiles') is available
+  const LEGACY_CONFIG_PATH = pathResolve(new URL('.', import.meta.url).pathname, 'subagent_pool_config.json');
   // Registered by @deepseek-ai/dsh-tool-subagent (model-selection-settings.js
   // exports name = 'subagent-model-selection-settings'); settings.update() takes
   // the profile entry id, so this must match exactly or every write throws
   // "No configurable plugin entry".
   const NS_SELECTION = 'subagent-model-selection-settings';
   const NS_DEFAULT = 'agent-default-model';
+
+  // Track auto-sync state
+  let autoSyncHandle = null;
 
   // Canonical thinking-effort ladder
   const EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -75,6 +82,7 @@ export function apply(ctx, config) {
   let reason = 'starting';
   const tracked = new Map();
   let sessions = null;
+  let profiles = null;
 
   // Live Config-entry handle (exported `Config` above). Volatile fields arrive
   // as Volatile handles with .get(); plain values are used as-is. `cs()` is the
@@ -95,8 +103,13 @@ export function apply(ctx, config) {
       totalCapAuto: field('totalCapAuto', false) === true,
       queueMaxWaitSec: field('queueMaxWaitSec', 300),
       queueMaxLen: field('queueMaxLen', 20),
-      routes: field('routes', [])
+      routes: field('routes', []),
+      autoSyncEnabled: field('autoSyncEnabled', false) === true,
+      autoSyncIntervalSec: field('autoSyncIntervalSec', 300),
+      autoSyncFilterRemoved: field('autoSyncFilterRemoved', true) === true,
+      autoSyncAddNew: field('autoSyncAddNew', false) === true
     };
+    // Auto-sync fields are optional for backwards compatibility
     if (validateConfig(cfg)) return null; // invalid live value: keep last good
     return cfg;
   }
@@ -109,6 +122,12 @@ export function apply(ctx, config) {
       if (enabled) applyNamespace(); else restoreNamespace();
     }
     processQueue();
+    // Restart auto-sync timer with new settings
+    if (cfg.autoSyncEnabled) {
+      startAutoSyncTimer();
+    } else {
+      stopAutoSyncTimer();
+    }
   }
   // Set once the settings entry has been synced with our persisted JSON at
   // boot (or the entry is authoritative because no JSON existed); before that,
@@ -290,24 +309,78 @@ export function apply(ctx, config) {
   }
 
   // ---- fs load / write (via node:fs/promises, not the dsh fs service) ----
-  function loadConfig() {
-    return fsPromises.then(function (fsP) {
-      const resolved = pathResolve(CONFIG_PATH);
-      return fsP.readFile(resolved, 'utf8').then(function (content) {
+  
+  // Resolve config path: prefer profile-level, fall back to legacy plugin dir
+  async function resolveConfigPath() {
+    // First try to get the profile directory from profiles service
+    if (profiles) {
+      try {
+        const activeProfile = profiles.getActive?.();
+        if (activeProfile && activeProfile.dir) {
+          const profileDir = activeProfile.dir;
+          const profileConfigDir = pathResolve(profileDir, 'config');
+          const profileConfigPath = pathResolve(profileConfigDir, 'subagent-pool-config.json');
+          // Check if profile-level config exists
+          const fsP = await fsPromises;
+          await fsP.access(profileConfigPath, fsP.constants.R_OK).catch(() => {
+            throw new Error('Profile config not found');
+          });
+          return profileConfigPath;
+        }
+      } catch (e) {
+        // Fall through to legacy path
+      }
+    }
+    // Fall back to legacy plugin directory for backwards compatibility
+    return LEGACY_CONFIG_PATH;
+  }
+
+  async function loadConfig() {
+    return fsPromises.then(async (fsP) => {
+      let resolvedPath;
+      try {
+        resolvedPath = await resolveConfigPath();
+      } catch (e) {
+        resolvedPath = LEGACY_CONFIG_PATH;
+      }
+      
+      // Try resolved path, then legacy path
+      try {
+        const content = await fsP.readFile(resolvedPath, 'utf8');
         let cfg;
         try { cfg = JSON.parse(content); } catch (e) { return { config: null, enabled: false, reason: 'config is not valid JSON' }; }
         const verr = validateConfig(cfg);
         if (verr) return { config: null, enabled: false, reason: 'config invalid: ' + verr };
         if (cfg.enabled !== true) return { config: cfg, enabled: false, reason: 'config enabled is not true' };
         return { config: cfg, enabled: true, reason: '' };
-      }).catch(function () {
-        return { config: null, enabled: false, reason: 'config not found/unreadable: ' + CONFIG_PATH };
-      });
+      } catch (e) {
+        // Try legacy path as fallback
+        try {
+          const content = await fsP.readFile(LEGACY_CONFIG_PATH, 'utf8');
+          let cfg;
+          try { cfg = JSON.parse(content); } catch (e) { return { config: null, enabled: false, reason: 'config is not valid JSON' }; }
+          const verr = validateConfig(cfg);
+          if (verr) return { config: null, enabled: false, reason: 'config invalid: ' + verr };
+          if (cfg.enabled !== true) return { config: cfg, enabled: false, reason: 'config enabled is not true' };
+          // Migrate: write to profile location
+          try {
+            await fsP.writeFile(LEGACY_CONFIG_PATH, JSON.stringify(cfg, null, 2), { encoding: 'utf8' });
+          } catch (migrateErr) {}
+          return { config: cfg, enabled: true, reason: '' };
+        } catch (e2) {
+          return { config: null, enabled: false, reason: 'config not found in profile or legacy location' };
+        }
+      }
     });
   }
-  function writeConfig(cfg) {
-    return fsPromises.then(function (fsP) {
-      const resolved = pathResolve(CONFIG_PATH);
+
+  async function writeConfig(cfg) {
+    return fsPromises.then(async (fsP) => {
+      const resolved = await resolveConfigPath();
+      const dir = pathResolve(resolved, '..');
+      try {
+        await fsP.mkdir(dir, { recursive: true });
+      } catch (e) {}
       return fsP.writeFile(resolved, JSON.stringify(cfg, null, 2), { encoding: 'utf8' });
     });
   }
@@ -360,6 +433,76 @@ export function apply(ctx, config) {
     const a = p && p.agent;
     if (a && a.id) tracked.delete(a.id);
     processQueue();
+  }
+
+  // Live liveness signal for an agent. dsh-agent itself consults
+  // agent.status ("running"/"idle", emitted by dsh-agent-loop's phase
+  // transitions); there is no session.getSnapshot() on the agent object.
+  // Returns null when the signal is unavailable so callers can defer.
+  function readStatus(a) {
+    try {
+      if (a && typeof a.status === 'string') return a.status === 'running' ? 'running' : 'idle';
+    } catch (e) {}
+    return null;
+  }
+
+  // ---- reconciliation ----
+  // tracked is only mutated by agent/created|status|disposed. When agent/disposed
+  // never fires (archived/aborted sessions, agents kept alive after error) a
+  // zombie entry keeps a route "running" forever — the route reads as exhausted
+  // while nothing uses it. When agent/created is missed (restored sessions) a real
+  // subagent is uncounted and its spawn bypasses the cap. reconcile() sweeps
+  // tracked against the live agent registry to fix both directions.
+  function reconcile() {
+    if (!agents || typeof agents.list !== 'function') return null;
+    let list;
+    try { list = agents.list(); } catch (e) { return null; }
+    if (!Array.isArray(list)) return null;
+    let archived = null;
+    try {
+      if (workspaceRegistry && Array.isArray(workspaceRegistry.archivedSessionIds)) archived = workspaceRegistry.archivedSessionIds;
+    } catch (e) {}
+    const live = new Map();
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (!a || !a.id || !isSubagent(a)) continue;
+      const sid = (a.session && a.session.id) || null;
+      // Archived sessions are invisible in the UI; don't let them hold a slot.
+      if (archived && sid && archived.indexOf(sid) !== -1) continue;
+      live.set(a.id, a);
+    }
+    let dropped = 0, adopted = 0;
+    for (const entry of tracked) {
+      if (!live.has(entry[0])) {
+        const info = entry[1];
+        tracked.delete(entry[0]);
+        dropped++;
+        log('pool: reconcile dropped zombie slot ' + entry[0] + ' (route ' + info.route.provider + '/' + info.route.model + ', was ' + info.status + ')');
+      }
+    }
+    for (const entry of live) {
+      const id = entry[0], a = entry[1];
+      const st = readStatus(a);
+      if (tracked.has(id)) {
+        // Resync: a tracked entry stuck at 'running' while its agent is no
+        // longer running (missed/stale agent/status events) would phantom-hold
+        // a cap slot — the "route exhausted but nothing uses it" symptom.
+        // When the live signal is absent (st === null) keep the tracked status
+        // rather than blindly downgrading a genuinely running agent.
+        const cur = tracked.get(id);
+        if (st !== null && cur.status !== st) {
+          log('pool: reconcile resynced ' + id + ' status ' + cur.status + ' -> ' + st);
+          cur.status = st;
+        }
+        continue;
+      }
+      const rt = routeFor(a);
+      tracked.set(id, { id: id, route: rt, status: st === null ? 'idle' : st });
+      adopted++;
+      log('pool: reconcile adopted missed subagent ' + id + ' on ' + rt.provider + '/' + rt.model + ' (' + (st === null ? 'idle' : st) + ')');
+    }
+    if (dropped || adopted) processQueue();
+    return { dropped: dropped, adopted: adopted };
   }
 
   // ---- guard helpers ----
@@ -497,8 +640,19 @@ export function apply(ctx, config) {
   }
 
   // Async guard for the waterfall
+  let lastBypassLog = 0;
   function guardAsync(exec) {
-    if (!enabled || !cs()) return Promise.resolve(null);
+    if (!enabled || !cs()) {
+      // Passthrough must be visible: without this log, "spawns without the
+      // pool" leave no trace at all (rate-limited to once a minute).
+      const now = Date.now();
+      if (now - lastBypassLog > 60000) {
+        lastBypassLog = now;
+        log('pool: guard passthrough (enabled=' + enabled + ', configLoaded=' + (!!cs()) + ') — subagent spawns NOT pooled right now');
+      }
+      return Promise.resolve(null);
+    }
+    reconcile(); // fresh counts before deciding: drop zombie slots, adopt missed spawns
     const name = exec && exec.name;
     if (name === 'subagent' || name === 'subagent_fork') {
       const route = requestedRoute(exec && exec.arguments);
@@ -548,6 +702,7 @@ export function apply(ctx, config) {
     return v;
   }
   function statusPayload() {
+    try { reconcile(); } catch (e) {}
     const c = counts();
     const out = { enabled: enabled };
     if (cs() && Array.isArray(cs().routes)) {
@@ -556,6 +711,20 @@ export function apply(ctx, config) {
       out.totalCapStored = (typeof cs().totalCap === 'number') ? cs().totalCap : 2;
       out.totalRunning = c.totalRunning;
       out.routes = cs().routes.map(routeView);
+      // Tracked routes that no config row covers (spawns that bypassed the
+      // guard, e.g. workflow-internal agent() calls): surface them so the
+      // per-route lines sum to totalRunning instead of silently disagreeing.
+      const cfgKeys = {};
+      for (let i = 0; i < cs().routes.length; i++) {
+        const r = cs().routes[i];
+        if (r && r.provider && r.model) cfgKeys[r.provider + '/' + r.model] = true;
+      }
+      const unconfigured = [];
+      for (const k in c.byRoute) {
+        if (cfgKeys[k]) continue;
+        unconfigured.push({ key: k, running: c.byRoute[k].running, idle: c.byRoute[k].idle });
+      }
+      if (unconfigured.length > 0) out.unconfigured = unconfigured;
       out.queue = {
         total: queue.length,
         maxLen: queueMaxLen(),
@@ -569,6 +738,13 @@ export function apply(ctx, config) {
         out.queue.perRoute[k] = (out.queue.perRoute[k] || 0) + 1;
         out.queue.waiting.push({ id: e.id, route: k, waitingSec: Math.round((Date.now() - e.since) / 1000) });
       }
+      // Add auto-sync status
+      out.autoSync = {
+        enabled: cs().autoSyncEnabled === true,
+        intervalSec: cs().autoSyncIntervalSec || 300,
+        filterRemoved: cs().autoSyncFilterRemoved !== false,
+        addNew: cs().autoSyncAddNew === true
+      };
     }
     if (!enabled) out.inactiveReason = reason;
     return out;
@@ -618,7 +794,11 @@ export function apply(ctx, config) {
       totalCapAuto: cfg.totalCapAuto === true,
       queueMaxWaitSec: cfg.queueMaxWaitSec,
       queueMaxLen: cfg.queueMaxLen,
-      routes: cfg.routes
+      routes: cfg.routes,
+      autoSyncEnabled: cfg.autoSyncEnabled === true,
+      autoSyncIntervalSec: cfg.autoSyncIntervalSec || 300,
+      autoSyncFilterRemoved: cfg.autoSyncFilterRemoved !== false,
+      autoSyncAddNew: cfg.autoSyncAddNew === true
     };
     return settings.update(name, patch).then(function () {
       log('pool: settings entry applied (subagent-pool)');
@@ -637,10 +817,25 @@ export function apply(ctx, config) {
         // Entry is authoritative from here on; cs() picks up GUI edits live.
         entrySynced = true;
         const live = readLive();
-        if (live) { adopt(live, { namespace: false }); } else { configState = res.config; enabled = res.enabled; reason = res.reason; }
+        if (live) { adopt(live, { namespace: false }); } else { 
+          configState = res.config; 
+          enabled = res.enabled; 
+          reason = res.reason;
+          // Set default auto-sync values if not present
+          if (configState) {
+            configState.autoSyncEnabled = configState.autoSyncEnabled || false;
+            configState.autoSyncIntervalSec = configState.autoSyncIntervalSec || 300;
+            configState.autoSyncFilterRemoved = configState.autoSyncFilterRemoved !== false;
+            configState.autoSyncAddNew = configState.autoSyncAddNew || false;
+          }
+        }
         log('pool: ' + (enabled ? 'active' : 'inactive') + (reason ? ' (' + reason + ')' : ''));
         if (enabled) applyNamespace(); else restoreNamespace();
         processQueue();
+        // Start auto-sync timer if enabled
+        if (enabled && configState && configState.autoSyncEnabled) {
+          startAutoSyncTimer();
+        }
         return null;
       };
       if (res.config) {
@@ -703,6 +898,7 @@ export function apply(ctx, config) {
         },
         execute: function () {
           if (!enabled || !cs()) return 'Subagent pool is disabled or not configured.';
+          try { reconcile(); } catch (e) {}
           const c = counts();
           const lines = [];
           lines.push('Subagent pool: enabled, total cap ' + effCap() + (cs().totalCapAuto === true ? ' (auto = sum of route caps)' : '') + ', running ' + c.totalRunning + ', queued ' + queue.length);
@@ -718,6 +914,17 @@ export function apply(ctx, config) {
             if (p.bestFor) parts.push('best for: ' + p.bestFor);
             if (r.maxThinking) parts.push('max thinking: ' + r.maxThinking);
             lines.push(parts.join(' | '));
+          }
+          // Tracked routes with no config row (spawns that bypassed the guard)
+          // so the lines sum to totalRunning instead of silently disagreeing.
+          const cfgKeys = {};
+          for (let i = 0; i < cs().routes.length; i++) {
+            const r = cs().routes[i];
+            if (r && r.provider && r.model) cfgKeys[r.provider + '/' + r.model] = true;
+          }
+          for (const k in c.byRoute) {
+            if (cfgKeys[k]) continue;
+            lines.push('  ' + k + ' — NOT CONFIGURED (running ' + c.byRoute[k].running + ', idle ' + c.byRoute[k].idle + ') — spawned outside the pool routes');
           }
           return lines.join('\n');
         }
@@ -770,14 +977,204 @@ export function apply(ctx, config) {
     }
 
     if (timer && typeof timer.interval === 'function') {
+      // Adaptive safety-net sweep. Every observation path (guardAsync, the
+      // statusPayload REST poll, the pool_status tool) reconciles on demand
+      // and agent lifecycle events drive processQueue, so this timer only
+      // catches MISSED events. Keep the fast cadence only while subagents are
+      // tracked or spawns are queued; when the pool is idle there is nothing
+      // that can drift at 5s resolution, so sweep slowly instead.
+      let sweepHandle = null;
+      const cancelSweep = function () {
+        if (sweepHandle) { try { sweepHandle(); } catch (e) {} sweepHandle = null; }
+      };
+      const scheduleSweep = function () {
+        cancelSweep();
+        const busy = tracked.size > 0 || queue.length > 0;
+        sweepHandle = timer.interval(function () {
+          try { reconcile(); } catch (e) {}
+          processQueue();
+          scheduleSweep();
+        }, busy ? 5000 : 60000);
+      };
       ctx.effect(function () {
-        return timer.interval(function () { processQueue(); }, 5000);
+        scheduleSweep();
+        return cancelSweep;
       }, 'subagent-pool-queue-sweep');
     }
 
     ctx.effect(function () {
       return function () { flushQueue('stopped while request was waiting in the queue.'); };
     }, 'subagent-pool-queue-flush');
+  }
+
+  // ---- Auto-sync functionality ----
+  
+  // Discover all available models from all providers
+  async function discoverAllModels() {
+    var discovered = { byProvider: {}, allModels: [] };
+    if (!llm) return discovered;
+    try {
+      // Use listConfigurableProviders to get settingsNs for each provider
+      var configurableProviders = llm.listConfigurableProviders?.() || [];
+      for (var p of configurableProviders) {
+        try {
+          var models = await llm.discoverModels(p.settingsNs, { provider: p.provider }).catch(() => []);
+          var modelIds = models.map(m => m.id);
+          discovered.byProvider[p.provider] = modelIds;
+          discovered.allModels.push(...modelIds.map(id => ({ provider: p.provider, model: id })));
+        } catch (e) {
+          log('pool: discoverModels failed for ' + p.provider + ': ' + (e.message || e));
+          // Keep provider in discovered list even if discovery fails
+          if (!discovered.byProvider[p.provider]) discovered.byProvider[p.provider] = [];
+        }
+      }
+    } catch (e) {
+      log('pool: listConfigurableProviders failed: ' + (e.message || e));
+    }
+    return discovered;
+  }
+
+  // Perform auto-sync: filter removed routes, optionally add new ones
+  async function autoSync(cfg, opts) {
+    var discovered = await discoverAllModels();
+    var removed = [];
+    var added = [];
+    var originalRoutes = cfg.routes.filter(r => r.cap > 0);
+
+    // Filter removed routes
+    if (opts && opts.filterRemoved) {
+      for (var r of originalRoutes) {
+        var availableModels = discovered.byProvider[r.provider];
+        if (!availableModels || !availableModels.includes(r.model)) {
+          removed.push({ provider: r.provider, model: r.model, reason: 'deleted' });
+        }
+      }
+    }
+
+    // Auto-add new routes (if enabled and we have discovery data)
+    if (opts && opts.addNew && discovered.allModels.length > 0) {
+      var existingKeys = new Set(originalRoutes.map(r => r.provider + '/' + r.model));
+      for (var entry of discovered.allModels) {
+        var key = entry.provider + '/' + entry.model;
+        if (!existingKeys.has(key)) {
+          // Create a default route for the new model
+          var newRoute = {
+            provider: entry.provider,
+            model: entry.model,
+            cap: 1,
+            tier: '',
+            maxThinking: '',
+            profile: {}
+          };
+          added.push({ provider: entry.provider, model: entry.model });
+        }
+      }
+    }
+
+    // Build new routes list
+    var allProviders = discovered.byProvider;
+    var newRoutes = [];
+    
+    for (var r of originalRoutes) {
+      var availableModels = discovered.byProvider[r.provider];
+      if (!availableModels || availableModels.includes(r.model)) {
+        // Keep existing route
+        newRoutes.push(r);
+      } else if (opts && !opts.filterRemoved) {
+        // Keep route even if model not available (for manual re-add)
+        newRoutes.push(r);
+      }
+      // If filterRemoved, skip the route (already recorded in removed)
+    }
+
+    // Add new routes if enabled
+    if (opts && opts.addNew) {
+      for (var entry of discovered.allModels) {
+        var key = entry.provider + '/' + entry.model;
+        if (!originalRoutes.some(r => r.provider + '/' + r.model === key)) {
+          newRoutes.push({
+            provider: entry.provider,
+            model: entry.model,
+            cap: 1,
+            tier: '',
+            maxThinking: '',
+            profile: {}
+          });
+        }
+      }
+    }
+
+    // If we made changes, update the config
+    var changed = removed.length > 0 || added.length > 0;
+    if (changed) {
+      var updated = Object.assign({}, cfg);
+      updated.routes = newRoutes;
+      // Filter to only positive-capacity routes
+      if (opts && opts.filterRemoved) {
+        updated.routes = updated.routes.filter(r => !removed.some(re => re.provider === r.provider && re.model === r.model));
+      }
+      try {
+        await writeConfig(updated);
+        entrySynced = true;
+        if (settings) {
+          await settings.update(name, {
+            enabled: updated.enabled === true,
+            totalCap: updated.totalCap,
+            totalCapAuto: updated.totalCapAuto === true,
+            queueMaxWaitSec: updated.queueMaxWaitSec,
+            queueMaxLen: updated.queueMaxLen,
+            routes: updated.routes,
+            autoSyncEnabled: updated.autoSyncEnabled === true,
+            autoSyncIntervalSec: updated.autoSyncIntervalSec,
+            autoSyncFilterRemoved: updated.autoSyncFilterRemoved !== false,
+            autoSyncAddNew: updated.autoSyncAddNew === true
+          }).catch(function (e) { log('pool: auto-sync settings update failed: ' + e); });
+        }
+        adopt(updated, { namespace: true });
+        // Sync all sessions with new routes
+        var syncModels = newRoutes
+          .filter(function (r) { return r.cap > 0; })
+          .map(function (r) { return { provider: r.provider, model: r.model }; });
+        if (syncModels.length > 0) {
+          syncAllSessions(syncModels).catch(function (e) { log('pool: auto-sync session sync failed: ' + e); });
+        }
+      } catch (e) {
+        log('pool: auto-sync config write failed: ' + e);
+      }
+    }
+
+    return { removed, added, changed, routes: newRoutes };
+  }
+
+  // Start auto-sync timer
+  function startAutoSyncTimer() {
+    stopAutoSyncTimer();
+    if (!enabled || !configState || !configState.autoSyncEnabled) return;
+    var interval = configState.autoSyncIntervalSec || 300;
+    autoSyncHandle = setInterval(async () => {
+      if (!configState || !configState.autoSyncEnabled) return;
+      try {
+        var result = await autoSync(configState, {
+          filterRemoved: configState.autoSyncFilterRemoved !== false,
+          addNew: configState.autoSyncAddNew === true
+        });
+        if (result.changed) {
+          log('pool: auto-sync changed ' + result.removed.length + ' removed, ' + result.added.length + ' added');
+        }
+      } catch (e) {
+        log('pool: auto-sync tick failed: ' + e);
+      }
+    }, interval * 1000);
+    log('pool: auto-sync timer started (interval: ' + interval + 's)');
+  }
+
+  // Stop auto-sync timer
+  function stopAutoSyncTimer() {
+    if (autoSyncHandle) {
+      clearInterval(autoSyncHandle);
+      autoSyncHandle = null;
+      log('pool: auto-sync timer stopped');
+    }
   }
 
   // ---- HTTP routes for the client half ----
@@ -986,6 +1383,84 @@ export function apply(ctx, config) {
       }
     });
 
+    // POST /subagent-pool/auto-sync — auto-discover available providers/models and sync routes
+    // Returns { removed: [], added: [] } showing changes made
+    webServer.register({
+      name: 'pool-auto-sync',
+      kind: 'exact',
+      path: '/subagent-pool/auto-sync',
+      handler: async function (req, res) {
+        if (req.method !== 'POST') { send(res, 200, { ok: false, error: 'POST required' }); return; }
+        try {
+          var cfg = cs();
+          if (!cfg || !cfg.enabled) { send(res, 200, { ok: false, error: 'pool not enabled' }); return; }
+          var autoSyncOpts = {
+            filterRemoved: cfg.autoSyncFilterRemoved !== false,
+            addNew: cfg.autoSyncAddNew === true
+          };
+          var result = await autoSync(cfg, autoSyncOpts);
+          send(res, 200, { ok: true, autoSync: result });
+        } catch (e) {
+          send(res, 200, { ok: false, error: 'auto-sync failed: ' + (e && e.message ? e.message : String(e)) });
+        }
+      }
+    });
+
+    // GET /subagent-pool/auto-sync-status — returns current auto-sync state and available providers
+    webServer.register({
+      name: 'pool-auto-sync-status',
+      kind: 'exact',
+      path: '/subagent-pool/auto-sync-status',
+      handler: async function (req, res) {
+        if (req.method !== 'GET') { send(res, 200, { ok: false, error: 'GET required' }); return; }
+        try {
+          var cfg = cs();
+          if (!cfg) { send(res, 200, { ok: false, error: 'pool not configured' }); return; }
+          
+          // Discover available providers and models
+          var discovery = { providers: [], byProvider: {} };
+          if (llm) {
+            try {
+              var allProviders = llm.listConfigurableProviders?.() || [];
+              discovery.providers = await Promise.all(allProviders.map(async (p) => {
+                var models = [];
+                try {
+                  models = await llm.discoverModels(p.settingsNs, { provider: p.provider }).catch(() => []);
+                } catch (e) {
+                  log('pool: discoverModels failed for ' + p.provider + ': ' + (e.message || e));
+                }
+                return {
+                  provider: p.provider,
+                  name: p.name || p.provider,
+                  models: models.map(m => m.id)
+                };
+              }));
+              discovery.byProvider = {};
+              for (var p of discovery.providers) {
+                discovery.byProvider[p.provider] = p.models;
+              }
+            } catch (e) {
+              log('pool: listConfigurableProviders failed: ' + (e.message || e));
+            }
+          }
+          
+          send(res, 200, {
+            ok: true,
+            autoSync: {
+              enabled: cfg.autoSyncEnabled === true,
+              intervalSec: cfg.autoSyncIntervalSec,
+              filterRemoved: cfg.autoSyncFilterRemoved !== false,
+              addNew: cfg.autoSyncAddNew === true
+            },
+            routes: cfg.routes,
+            discovery: discovery
+          });
+        } catch (e) {
+          send(res, 200, { ok: false, error: 'auto-sync-status failed: ' + (e && e.message ? e.message : String(e)) });
+        }
+      }
+    });
+
     // GET /subagent-pool/configure?config=BASE64
     webServer.register({
       name: 'pool-configure',
@@ -1006,7 +1481,11 @@ export function apply(ctx, config) {
           totalCapAuto: r.totalCapAuto !== undefined ? (r.totalCapAuto === true) : (base ? base.totalCapAuto === true : false),
           queueMaxWaitSec: r.queueMaxWaitSec !== undefined ? r.queueMaxWaitSec : (typeof base.queueMaxWaitSec === 'number' ? base.queueMaxWaitSec : 300),
           queueMaxLen: r.queueMaxLen !== undefined ? r.queueMaxLen : (Number.isInteger(base.queueMaxLen) ? base.queueMaxLen : 20),
-          routes: r.routes !== undefined ? r.routes : base.routes
+          routes: r.routes !== undefined ? r.routes : base.routes,
+          autoSyncEnabled: r.autoSyncEnabled !== undefined ? (r.autoSyncEnabled === true) : (base ? (base.autoSyncEnabled === true) : false),
+          autoSyncIntervalSec: r.autoSyncIntervalSec !== undefined ? r.autoSyncIntervalSec : (typeof base.autoSyncIntervalSec === 'number' ? base.autoSyncIntervalSec : 300),
+          autoSyncFilterRemoved: r.autoSyncFilterRemoved !== undefined ? (r.autoSyncFilterRemoved === true) : (base ? (base.autoSyncFilterRemoved === true) : true),
+          autoSyncAddNew: r.autoSyncAddNew !== undefined ? (r.autoSyncAddNew === true) : (base ? (base.autoSyncAddNew === true) : false)
         };
         const verr = validateConfig(next);
         if (verr) { send(res, 200, { ok: false, error: 'invalid config: ' + verr }); return; }
@@ -1022,7 +1501,11 @@ export function apply(ctx, config) {
               totalCapAuto: next.totalCapAuto === true,
               queueMaxWaitSec: next.queueMaxWaitSec,
               queueMaxLen: next.queueMaxLen,
-              routes: next.routes
+              routes: next.routes,
+              autoSyncEnabled: next.autoSyncEnabled === true,
+              autoSyncIntervalSec: next.autoSyncIntervalSec,
+              autoSyncFilterRemoved: next.autoSyncFilterRemoved !== false,
+              autoSyncAddNew: next.autoSyncAddNew === true
             }).catch(function (e) { log('pool: settings entry update failed: ' + e); });
           }
           adopt(next, { namespace: true });
@@ -1108,6 +1591,10 @@ export function apply(ctx, config) {
     timer = scope.timer;
   });
 
+  ctx.inject(['profiles'], (scope) => {
+    profiles = scope.profiles;
+  });
+
   ctx.inject(['webServer'], (scope) => {
     webServer = scope.webServer;
     try {
@@ -1120,9 +1607,9 @@ export function apply(ctx, config) {
   // NOTE: this plugin now declares `export const Config` above, which makes its
   // loader entry (`subagent-pool`) a configurable plugin entry. The pool writes
   // it via settings.update('subagent-pool', …) on boot (migrating the persisted
-  // subagent_pool_config.json) and on every /configure save; subagent_pool_config.json
-  // remains as the on-disk mirror. Reads go through cs(), which picks up live
-  // entry edits (Settings GUI / cordis.yml) via the volatile field handles.
+  // subagent_pool_config.json) and on every /configure save. Config is stored
+  // at profile-level: <profile>/config/subagent-pool-config.json with legacy
+  // fallback to plugin directory for backwards compatibility.
 
   registerEffects();
   boot().then(function () {

@@ -4,6 +4,7 @@
 # The cordis.patch.yml inserts the plugin row by package name so Node resolution
 # finds the installed module. The client is auto-loaded by DSH's client module
 # loader from the dsh/client.js export (declared in package.json exports).
+# Config is stored at profile-level: <profile>/config/subagent-pool-config.json
 - insert:
     - id: subagent-pool
       name: 'dsh-subagent-pool'
@@ -11,3 +12,7 @@
         enabled: true
         totalCap: 2
         routes: []
+        autoSyncEnabled: false
+        autoSyncIntervalSec: 300
+        autoSyncFilterRemoved: true
+        autoSyncAddNew: false

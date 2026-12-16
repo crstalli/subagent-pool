@@ -156,12 +156,17 @@ window.__ModuleLoader__.load(
 
           function patchForm(p) {
             setFormVal(function (f) {
-              return {
+              var result = {
                 enabled: p.enabled !== undefined ? p.enabled : f.enabled,
                 totalCap: p.totalCap !== undefined ? p.totalCap : f.totalCap,
                 totalCapAuto: p.totalCapAuto !== undefined ? p.totalCapAuto : f.totalCapAuto,
                 routes: p.routes !== undefined ? p.routes : f.routes
               };
+              if (p.autoSyncEnabled !== undefined) result.autoSyncEnabled = p.autoSyncEnabled;
+              if (p.autoSyncIntervalSec !== undefined) result.autoSyncIntervalSec = p.autoSyncIntervalSec;
+              if (p.autoSyncFilterRemoved !== undefined) result.autoSyncFilterRemoved = p.autoSyncFilterRemoved;
+              if (p.autoSyncAddNew !== undefined) result.autoSyncAddNew = p.autoSyncAddNew;
+              return result;
             });
           }
 
@@ -270,10 +275,23 @@ window.__ModuleLoader__.load(
                       enabled: s.enabled === true,
                       totalCap: typeof s.totalCapStored === 'number' ? s.totalCapStored : (typeof s.totalCap === 'number' ? s.totalCap : 2),
                       totalCapAuto: s.totalCapAuto === true,
-                      routes: s.routes.map(normRoute)
+                      routes: s.routes.map(normRoute),
+                      autoSyncEnabled: s.autoSyncEnabled === true,
+                      autoSyncIntervalSec: typeof s.autoSyncIntervalSec === 'number' ? s.autoSyncIntervalSec : 300,
+                      autoSyncFilterRemoved: s.autoSyncFilterRemoved !== false,
+                      autoSyncAddNew: s.autoSyncAddNew === true
                     };
                   }
-                  return { enabled: false, totalCap: 2, totalCapAuto: false, routes: DEFAULT_ROUTES.map(normRoute) };
+                  return { 
+                    enabled: false, 
+                    totalCap: 2, 
+                    totalCapAuto: false, 
+                    routes: DEFAULT_ROUTES.map(normRoute),
+                    autoSyncEnabled: false,
+                    autoSyncIntervalSec: 300,
+                    autoSyncFilterRemoved: true,
+                    autoSyncAddNew: false
+                  };
                 });
               })
               .catch(function (e) {
@@ -307,6 +325,11 @@ window.__ModuleLoader__.load(
                 { op: 'set', path: ['queueMaxLen'], value: Number.isInteger(cur.queueMaxLen) ? cur.queueMaxLen : 20 },
                 { op: 'set', path: ['routes'], value: patch.routes }
               ];
+              // Add auto-sync options
+              if (patch.autoSyncEnabled !== undefined) ops.push({ op: 'set', path: ['autoSyncEnabled'], value: patch.autoSyncEnabled === true });
+              if (patch.autoSyncIntervalSec !== undefined) ops.push({ op: 'set', path: ['autoSyncIntervalSec'], value: patch.autoSyncIntervalSec });
+              if (patch.autoSyncFilterRemoved !== undefined) ops.push({ op: 'set', path: ['autoSyncFilterRemoved'], value: patch.autoSyncFilterRemoved === true });
+              if (patch.autoSyncAddNew !== undefined) ops.push({ op: 'set', path: ['autoSyncAddNew'], value: patch.autoSyncAddNew === true });
               f.mutate(ops, f.state.revision)
                 .then(function (ok) {
                   if (ok === true) { refresh(); } else { setLastErrorVal('settings rejected the write'); }
@@ -344,7 +367,11 @@ window.__ModuleLoader__.load(
                 enabled: v.enabled === true,
                 totalCap: typeof v.totalCap === 'number' ? v.totalCap : 2,
                 totalCapAuto: v.totalCapAuto === true,
-                routes: Array.isArray(v.routes) && v.routes.length > 0 ? v.routes.map(normRoute) : cur2.routes
+                routes: Array.isArray(v.routes) && v.routes.length > 0 ? v.routes.map(normRoute) : cur2.routes,
+                autoSyncEnabled: v.autoSyncEnabled === true,
+                autoSyncIntervalSec: typeof v.autoSyncIntervalSec === 'number' ? v.autoSyncIntervalSec : 300,
+                autoSyncFilterRemoved: v.autoSyncFilterRemoved !== false,
+                autoSyncAddNew: v.autoSyncAddNew === true
               };
             });
           }, [props && props.form && props.form.state]);
@@ -786,32 +813,26 @@ window.__ModuleLoader__.load(
               console.error('[subagent-pool] React not available, card skipped');
               return;
             }
-            // Render the card on this bundle's detail page in the Plugins
-            // screen: v0.2.2-rc.1 renders `plugins.bundle.config` keyed by the
-            // bundle package name with view 'page' (plugin-manager client.js).
-            // The previous targets (settings.plugin.item,
-            // settings.agentPresets.configurable) are not declared slots in
-            // this version, so the card never rendered anywhere.
+            // Standard Settings section registration (works in any GUI):
+            scope.slots.inject("settings.section", function* () {
+              yield scope.slots.register(
+                { name: 'settings.section', id: NAME, order: 45, label: 'Subagent Pool', locale: NS },
+                function (props) { return Card(props); }
+              );
+            });
+            // Optional: Plugins UI integration (requires dsh-client-ui-plugin-manager):
             scope.slots.inject("plugins.bundle.config", function* () {
               yield scope.slots.register(
                 { name: 'plugins.bundle.config', id: NAME, key: 'dsh-subagent-pool', order: 10 },
                 function (props) { return Card(props); }
               );
             });
-            // Standard third-party config page: the row page inside the bundle
-            // (Plugins -> dsh-subagent-pool -> subagent-pool row) renders
-            // plugins.row.config keyed "<pkg>#<rowId>" and passes
-            // form = { state, mutate } for this entry's Config schema — the
-            // cookbook path (form.state / form.mutate, volatile hot-apply).
             scope.slots.inject("plugins.row.config", function* () {
               yield scope.slots.register(
                 { name: 'plugins.row.config', id: NAME, key: 'dsh-subagent-pool#subagent-pool', order: 10 },
                 function (props) { return Card(props); }
               );
             });
-            // Also give the pool a page inside Settings -> Built-in plugins
-            // (documented slot contract: settings.plugins.tab, list, options
-            // id/order/label; the section owner renders label as the tab).
             scope.slots.inject("settings.plugins.tab", function* () {
               yield scope.slots.register(
                 { name: 'settings.plugins.tab', id: 'subagent-pool', order: 60, label: 'Subagent Pool' },
