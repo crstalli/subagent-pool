@@ -802,46 +802,32 @@ window.__ModuleLoader__.load(
       var Card = react ? CardFactory(react) : null;
 
       function apply(ctx) {
-        if (typeof ctx.inject !== "function") {
+        if (!ctx.slots) return;
+        if (!Card) {
+          console.error('[subagent-pool] React not available, card skipped');
           return;
         }
-        ctx.inject(["slots"], function (scope) {
-          try {
-            var slots = scope.slots;
-            if (!slots) return;
-            if (!Card) {
-              console.error('[subagent-pool] React not available, card skipped');
-              return;
-            }
-            // Standard Settings section registration (works in any GUI):
-            scope.slots.inject("settings.section", function* () {
-              yield scope.slots.register(
-                { name: 'settings.section', id: NAME, order: 45, label: 'Subagent Pool', locale: NS },
-                function (props) { return Card(props); }
-              );
-            });
-            // Optional: Plugins UI integration (requires dsh-client-ui-plugin-manager):
-            scope.slots.inject("plugins.bundle.config", function* () {
-              yield scope.slots.register(
-                { name: 'plugins.bundle.config', id: NAME, key: 'dsh-subagent-pool', order: 10 },
-                function (props) { return Card(props); }
-              );
-            });
-            scope.slots.inject("plugins.row.config", function* () {
-              yield scope.slots.register(
-                { name: 'plugins.row.config', id: NAME, key: 'dsh-subagent-pool#subagent-pool', order: 10 },
-                function (props) { return Card(props); }
-              );
-            });
-            scope.slots.inject("settings.plugins.tab", function* () {
-              yield scope.slots.register(
-                { name: 'settings.plugins.tab', id: 'subagent-pool', order: 60, label: 'Subagent Pool' },
-                function (props) { return Card(props); }
-              );
-            });
-          } catch (err) {
-            console.error('[subagent-pool] register failed:', err);
-          }
+        // Settings page: the shell renders every settings.section entry as a
+        // nav item. This registration supplies no `form` prop, so the card
+        // falls back to its /subagent-pool/* HTTP endpoints.
+        ctx.slots.inject("settings.section", function () {
+          return ctx.slots.register(
+            { name: 'settings.section', id: NAME, order: 45, label: 'Subagent Pool' },
+            Card
+          );
+        });
+        // Plugins UI integration (plugin manager detail page), when present.
+        ctx.slots.inject("plugins.bundle.config", function () {
+          return ctx.slots.register(
+            { name: 'plugins.bundle.config', id: NAME, key: 'dsh-subagent-pool', order: 10 },
+            Card
+          );
+        });
+        ctx.slots.inject("plugins.row.config", function () {
+          return ctx.slots.register(
+            { name: 'plugins.row.config', id: NAME, key: 'dsh-subagent-pool#subagent-pool', order: 10 },
+            Card
+          );
         });
       }
 
