@@ -1009,29 +1009,53 @@ export function apply(ctx, config) {
 
   // ---- Auto-sync functionality ----
   
-  // Discover all available models from all providers
+  // Discover all available models from all providers.
+  //
+  // Two independent sources, UNIONed per provider:
+  //   llm.listModels(provider)      — the adapter's registry (what spawning
+  //                                  resolves through; what pool_status shows)
+  //   llm.discoverModels(ns, ...)   — live endpoint interrogation (models the
+  //                                  registry has not caught up with)
+  // They genuinely disagree (qwen/qwen4-35b-a3b is registry-only;
+  // moonshotai/kimi-k3.1-pro is discovery-only), so a model reachable by
+  // either path is callable. A provider whose merged list is EMPTY means
+  // "unknown" (no discovery support / transient failure) — never "gone".
+  // Only a provider absent from this map is gone.
   async function discoverAllModels() {
     var discovered = { byProvider: {}, allModels: [] };
     if (!llm) return discovered;
     try {
-      // Use listConfigurableProviders to get settingsNs for each provider
       var configurableProviders = llm.listConfigurableProviders?.() || [];
       for (var p of configurableProviders) {
+        var ids = {};
+        // Source 1: adapter registry (what the pool can actually spawn).
+        try {
+          var registry = await llm.listModels(p.provider).catch(() => []);
+          for (var m of registry) ids[m.id] = true;
+        } catch (e) { log('pool: listModels failed for ' + p.provider + ': ' + (e.message || e)); }
+        // Source 2: live endpoint discovery.
         try {
           var models = await llm.discoverModels(p.settingsNs, { provider: p.provider }).catch(() => []);
-          var modelIds = models.map(m => m.id);
-          discovered.byProvider[p.provider] = modelIds;
-          discovered.allModels.push(...modelIds.map(id => ({ provider: p.provider, model: id })));
-        } catch (e) {
-          log('pool: discoverModels failed for ' + p.provider + ': ' + (e.message || e));
-          // Keep provider in discovered list even if discovery fails
-          if (!discovered.byProvider[p.provider]) discovered.byProvider[p.provider] = [];
-        }
+          for (var m2 of models) ids[m2.id] = true;
+        } catch (e) { log('pool: discoverModels failed for ' + p.provider + ': ' + (e.message || e)); }
+        var modelIds = Object.keys(ids);
+        discovered.byProvider[p.provider] = modelIds;
+        for (var i = 0; i < modelIds.length; i++) discovered.allModels.push({ provider: p.provider, model: modelIds[i] });
       }
     } catch (e) {
       log('pool: listConfigurableProviders failed: ' + (e.message || e));
     }
     return discovered;
+  }
+  // True when a route's model provably no longer exists for its provider:
+  // the provider is gone (absent from discovery) OR it answered with a
+  // non-empty model list that does not name the model. An empty list proves
+  // nothing (no discovery support, or a transient failure) and keeps the route.
+  function modelProvablyRemoved(discovered, provider, model) {
+    var available = discovered && discovered.byProvider ? discovered.byProvider[provider] : undefined;
+    if (available === undefined) return true;              // provider itself is gone
+    if (!Array.isArray(available) || available.length === 0) return false; // unknown — keep
+    return available.indexOf(model) === -1;                // provably absent
   }
 
   // Perform auto-sync: filter removed routes, optionally add new ones
@@ -1041,11 +1065,17 @@ export function apply(ctx, config) {
     var added = [];
     var originalRoutes = cfg.routes.filter(r => r.cap > 0);
 
+    // No discovery data at all: abort rather than prune everything (a total
+    // listConfigurableProviders failure must not empty the pool).
+    if (Object.keys(discovered.byProvider).length === 0) {
+      log('pool: auto-sync aborted — no discovery data');
+      return { removed: [], added: [], changed: false, routes: originalRoutes };
+    }
+
     // Filter removed routes
     if (opts && opts.filterRemoved) {
       for (var r of originalRoutes) {
-        var availableModels = discovered.byProvider[r.provider];
-        if (!availableModels || !availableModels.includes(r.model)) {
+        if (modelProvablyRemoved(discovered, r.provider, r.model)) {
           removed.push({ provider: r.provider, model: r.model, reason: 'deleted' });
         }
       }
@@ -1076,15 +1106,11 @@ export function apply(ctx, config) {
     var newRoutes = [];
     
     for (var r of originalRoutes) {
-      var availableModels = discovered.byProvider[r.provider];
-      if (!availableModels || availableModels.includes(r.model)) {
-        // Keep existing route
-        newRoutes.push(r);
-      } else if (opts && !opts.filterRemoved) {
-        // Keep route even if model not available (for manual re-add)
+      if (!modelProvablyRemoved(discovered, r.provider, r.model)) {
+        // Keep existing route (available, or undiscoverable-but-not-gone)
         newRoutes.push(r);
       }
-      // If filterRemoved, skip the route (already recorded in removed)
+      // Otherwise the route is provably gone and already recorded in removed.
     }
 
     // Add new routes if enabled
