@@ -1047,15 +1047,16 @@ export function apply(ctx, config) {
     }
     return discovered;
   }
-  // True when a route's model provably no longer exists for its provider:
-  // the provider is gone (absent from discovery) OR it answered with a
-  // non-empty model list that does not name the model. An empty list proves
-  // nothing (no discovery support, or a transient failure) and keeps the route.
+  // True when a route's PROVIDER provably no longer exists: absent from the
+  // discovered provider set. Model-level removal is deliberately NOT judged:
+  // the three naming sources disagree in practice (the registry lists
+  // "qwen4" while the callable route id is "qwen/qwen4-35b-a3b", which
+  // appears in NEITHER list yet serves traffic successfully), so absence from
+  // a catalog proves nothing about a working route. Only a vanished provider
+  // is safe to prune; a dead model is removed by hand (or by monitoring).
   function modelProvablyRemoved(discovered, provider, model) {
-    var available = discovered && discovered.byProvider ? discovered.byProvider[provider] : undefined;
-    if (available === undefined) return true;              // provider itself is gone
-    if (!Array.isArray(available) || available.length === 0) return false; // unknown — keep
-    return available.indexOf(model) === -1;                // provably absent
+    var byProvider = discovered && discovered.byProvider ? discovered.byProvider : {};
+    return byProvider[provider] === undefined;            // provider itself is gone
   }
 
   // Perform auto-sync: filter removed routes, optionally add new ones
