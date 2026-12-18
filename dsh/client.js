@@ -146,6 +146,52 @@ window.__ModuleLoader__.load(
           .catch(function (e) { return Promise.reject(e); });
       }
 
+      // Stable component identities. Switch and Sel are defined ONCE at
+      // factory scope. Defining them inside PoolPage gave them a new function
+      // identity on every render, so the 3-second status poll re-rendered the
+      // card, React saw a changed component type and re-created the <select>
+      // DOM - closing any open dropdown (it read as a focus-outside blur).
+      // Exact replica of the GUI's own switch (._switch_1ik0f_5):
+      // 36x20 track, 2px inset, 16px thumb, translate(16px) when on.
+      function Switch(props) {
+        return React.createElement('button', {
+          type: 'button', role: 'switch', 'aria-checked': props.on ? 'true' : 'false',
+          'aria-label': props.label || 'Toggle',
+          title: props.title || (props.on ? 'Enabled — click to disable' : 'Disabled — click to enable'),
+          disabled: !!props.disabled,
+          onClick: props.onClick,
+          style: {
+            boxSizing: 'border-box', position: 'relative', flex: '0 0 auto',
+            width: 36, height: 20, padding: 2, border: 0, borderRadius: 999,
+            background: props.on ? T.brand : T.switchOff,
+            cursor: props.disabled ? 'default' : 'pointer',
+            opacity: props.disabled ? 0.5 : 1
+          }
+        }, React.createElement('span', {
+          style: {
+            display: 'block', width: 16, height: 16, borderRadius: '50%',
+            background: props.on ? T.thumbOn : T.thumbOff,
+            transform: props.on ? 'translate(16px)' : 'none',
+            transition: 'transform .12s ease'
+          }
+        }));
+      }
+
+      // Native <select> wrapped in the app's field styling + chevron.
+      function Sel(props) {
+        return React.createElement('span', { className: 'dsp-selwrap', style: props.wrapStyle || null },
+          React.createElement('select', {
+            className: 'dsp-select',
+            style: props.style || null,
+            disabled: props.disabled,
+            value: props.value,
+            title: props.title,
+            onChange: props.onChange
+          }, props.children),
+          React.createElement('span', { className: 'dsp-selchev', 'aria-hidden': true }, '▾')
+        );
+      }
+
       function CardFactory(react) {
         return function PoolPage(props) {
           // Slot ownerProps: { view, form? } — on the row page
@@ -225,47 +271,6 @@ window.__ModuleLoader__.load(
           function toggleRoute(i, cap) {
             if (cap > 0) { lastCapRef.current[i] = cap; updateRoute(i, { cap: 0 }); }
             else { updateRoute(i, { cap: lastCapRef.current[i] || 1 }); }
-          }
-
-          // Exact replica of the GUI's own switch (._switch_1ik0f_5):
-          // 36x20 track, 2px inset, 16px thumb, translate(16px) when on.
-          function Switch(props) {
-            return React.createElement('button', {
-              type: 'button', role: 'switch', 'aria-checked': props.on ? 'true' : 'false',
-              'aria-label': props.label || 'Toggle',
-              title: props.title || (props.on ? 'Enabled — click to disable' : 'Disabled — click to enable'),
-              disabled: !!props.disabled,
-              onClick: props.onClick,
-              style: {
-                boxSizing: 'border-box', position: 'relative', flex: '0 0 auto',
-                width: 36, height: 20, padding: 2, border: 0, borderRadius: 999,
-                background: props.on ? T.brand : T.switchOff,
-                cursor: props.disabled ? 'default' : 'pointer',
-                opacity: props.disabled ? 0.5 : 1
-              }
-            }, React.createElement('span', {
-              style: {
-                display: 'block', width: 16, height: 16, borderRadius: '50%',
-                background: props.on ? T.thumbOn : T.thumbOff,
-                transform: props.on ? 'translate(16px)' : 'none',
-                transition: 'transform .12s ease'
-              }
-            }));
-          }
-
-          // Native <select> wrapped in the app's field styling + chevron.
-          function Sel(props) {
-            return React.createElement('span', { className: 'dsp-selwrap', style: props.wrapStyle || null },
-              React.createElement('select', {
-                className: 'dsp-select',
-                style: props.style || null,
-                disabled: props.disabled,
-                value: props.value,
-                title: props.title,
-                onChange: props.onChange
-              }, props.children),
-              React.createElement('span', { className: 'dsp-selchev', 'aria-hidden': true }, '▾')
-            );
           }
 
           function removeRoute(i) {
