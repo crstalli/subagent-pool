@@ -124,8 +124,23 @@ window.__ModuleLoader__.load(
           .catch(function (e) { return Promise.reject(e); });
       }
 
+      // Unicode-safe base64: btoa() throws on any code point outside Latin1
+      // (an em dash in a label, a ✎ in a note), and the config travels as
+      // base64 in a query string. Encode the UTF-8 bytes, then base64 those.
+      function toBase64Unicode(str) {
+        try {
+          var bytes = new TextEncoder().encode(str);
+          var bin = '';
+          for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+          return btoa(bin);
+        } catch (e) {
+          // Pre-TextEncoder fallback: percent-encode, then strip the escapes.
+          return btoa(unescape(encodeURIComponent(str)));
+        }
+      }
+
       function configureApi(data) {
-        var b64 = btoa(JSON.stringify(data));
+        var b64 = toBase64Unicode(JSON.stringify(data));
         return fetch('/subagent-pool/configure?config=' + encodeURIComponent(b64), { method: 'GET', headers: { 'Accept': 'application/json' } })
           .then(function (r) { return r.json(); })
           .catch(function (e) { return Promise.reject(e); });
