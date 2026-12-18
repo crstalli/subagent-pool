@@ -312,20 +312,19 @@ export function apply(ctx, config) {
   
   // Resolve config path: prefer profile-level, fall back to legacy plugin dir
   async function resolveConfigPath() {
-    // First try to get the profile directory from profiles service
+    // Profile-level storage whenever the profile dir is known. The existence
+    // check this used to do made the profile path unreachable: the file only
+    // ever existed after a write, so every write went to the plugin
+    // directory inside node_modules — which any `pnpm install` / plugin
+    // reinstall replaces, silently reverting the pool to the shipped routes.
+    // writeConfig() creates the directory (mkdir recursive), so preferring the
+    // profile path unconditionally is safe; loadConfig() still falls back to
+    // the legacy file for reads when the profile-level one is absent.
     if (profiles) {
       try {
         const activeProfile = profiles.getActive?.();
         if (activeProfile && activeProfile.dir) {
-          const profileDir = activeProfile.dir;
-          const profileConfigDir = pathResolve(profileDir, 'config');
-          const profileConfigPath = pathResolve(profileConfigDir, 'subagent-pool-config.json');
-          // Check if profile-level config exists
-          const fsP = await fsPromises;
-          await fsP.access(profileConfigPath, fsP.constants.R_OK).catch(() => {
-            throw new Error('Profile config not found');
-          });
-          return profileConfigPath;
+          return pathResolve(pathResolve(activeProfile.dir, 'config'), 'subagent-pool-config.json');
         }
       } catch (e) {
         // Fall through to legacy path
