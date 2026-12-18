@@ -95,6 +95,18 @@ window.__ModuleLoader__.load(
         return (Number.isFinite(n) && n >= 0) ? n : 1;
       }
 
+      // Stable signature of the runtime state the status badge shows. The 3s
+      // poll uses it to skip setStatusVal when nothing actually changed, so an
+      // idle pool doesn't re-render the card every tick (which would close open
+      // dropdowns and clobber in-progress cap/toggle edits).
+      function statusSig(s) {
+        if (!s) return 'null';
+        var rt = (s.routes || []).map(function (r) {
+          return (r.provider || '') + '/' + (r.model || '') + ':' + r.cap + ':' + (r.running || 0) + ':' + (r.idle || 0);
+        }).join('|');
+        return [s.enabled, s.totalCap, s.totalRunning, (s.queue && s.queue.total) || 0, rt].join('#');
+      }
+
       function emptyProfile() {
         return { thinking: '', speed: '', instructions: '', bestFor: '', avoidFor: '', notes: '' };
       }
@@ -213,6 +225,7 @@ window.__ModuleLoader__.load(
           var [infoMapVal, setInfoMapVal] = React.useState({});
           var [openVal, setOpenVal] = React.useState({});
           var lastCapRef = React.useRef({});
+          var lastStatusSig = React.useRef(null);
           var inflight = {};
 
           function patchForm(p) {
@@ -285,7 +298,11 @@ window.__ModuleLoader__.load(
             return fetchJson('/subagent-pool/status')
               .then(function (s) {
                 setErrVal(null);
-                setStatusVal(s);
+                var sig = statusSig(s);
+                if (sig !== lastStatusSig.current) {
+                  lastStatusSig.current = sig;
+                  setStatusVal(s);
+                }
                 setFormVal(function (f) {
                   if (f && Array.isArray(f.routes) && f.routes.length > 0) {
                     return f;
