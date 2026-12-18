@@ -89,25 +89,39 @@ export function apply(ctx, config) {
   // single read path for pool state so edits made through the Settings GUI /
   // settings.update('subagent-pool', …) take effect without a plugin reload.
   let liveCfg = config; // live Config-entry handles (declared `Config` schema above)
-  function field(f, dflt) {
-    const v = liveCfg ? liveCfg[f] : undefined;
+  function fieldOf(src, f, dflt) {
+    const v = src ? src[f] : undefined;
     if (v === undefined || v === null) return dflt;
     return (typeof v.get === 'function') ? v.get() : v;
   }
+  function field(f, dflt) { return fieldOf(liveCfg, f, dflt); }
   function readLive() {
     if (!liveCfg) return null;
+    // Prefer a FRESH read of this entry through the settings service. The
+    // apply-time Volatile handles in liveCfg can freeze at an old snapshot
+    // (observed after a plugin reinstall swapped the entry generation): every
+    // cs() then re-adopts the frozen config and overwrites newer writes made
+    // through /configure or the Settings GUI. settings.get() returns the
+    // entry's current value; fall back to the handles when unavailable.
+    var src = liveCfg;
+    if (settings && typeof settings.get === 'function') {
+      try {
+        const entry = settings.get(name);
+        if (entry && typeof entry === 'object') src = entry;
+      } catch (e) { /* keep handles */ }
+    }
     const cfg = {
       version: 3,
-      enabled: field('enabled', true) === true,
-      totalCap: field('totalCap', 2),
-      totalCapAuto: field('totalCapAuto', false) === true,
-      queueMaxWaitSec: field('queueMaxWaitSec', 300),
-      queueMaxLen: field('queueMaxLen', 20),
-      routes: field('routes', []),
-      autoSyncEnabled: field('autoSyncEnabled', false) === true,
-      autoSyncIntervalSec: field('autoSyncIntervalSec', 300),
-      autoSyncFilterRemoved: field('autoSyncFilterRemoved', true) === true,
-      autoSyncAddNew: field('autoSyncAddNew', false) === true
+      enabled: fieldOf(src, 'enabled', true) === true,
+      totalCap: Number(fieldOf(src, 'totalCap', 2)),
+      totalCapAuto: fieldOf(src, 'totalCapAuto', false) === true,
+      queueMaxWaitSec: Number(fieldOf(src, 'queueMaxWaitSec', 300)),
+      queueMaxLen: Number(fieldOf(src, 'queueMaxLen', 20)),
+      routes: fieldOf(src, 'routes', []),
+      autoSyncEnabled: fieldOf(src, 'autoSyncEnabled', false) === true,
+      autoSyncIntervalSec: Number(fieldOf(src, 'autoSyncIntervalSec', 300)),
+      autoSyncFilterRemoved: fieldOf(src, 'autoSyncFilterRemoved', true) === true,
+      autoSyncAddNew: fieldOf(src, 'autoSyncAddNew', false) === true
     };
     // Auto-sync fields are optional for backwards compatibility
     if (validateConfig(cfg)) return null; // invalid live value: keep last good
