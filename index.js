@@ -101,13 +101,22 @@ export function apply(ctx, config) {
     // apply-time Volatile handles in liveCfg can freeze at an old snapshot
     // (observed after a plugin reinstall swapped the entry generation): every
     // cs() then re-adopts the frozen config and overwrites newer writes made
-    // through /configure or the Settings GUI. settings.get() returns the
-    // entry's current value; fall back to the handles when unavailable.
+    // through /configure or the Settings GUI. The settings service exposes
+    // describe() (there is no settings.get()); its volatile projection of our
+    // own entry is the authoritative current value. Fall back to the handles
+    // when describe() is unavailable or our entry isn't in the listing.
     var src = liveCfg;
-    if (settings && typeof settings.get === 'function') {
+    if (settings && typeof settings.describe === 'function') {
       try {
-        const entry = settings.get(name);
-        if (entry && typeof entry === 'object') src = entry;
+        var list = settings.describe();
+        if (Array.isArray(list)) {
+          for (var i = 0; i < list.length; i++) {
+            if (list[i] && list[i].ns === name && list[i].value && typeof list[i].value === 'object') {
+              src = list[i].value;
+              break;
+            }
+          }
+        }
       } catch (e) { /* keep handles */ }
     }
     const cfg = {
