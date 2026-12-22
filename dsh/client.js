@@ -255,7 +255,7 @@ window.__ModuleLoader__.load(
                 nr.profile = Object.assign({}, (nr.profile || {}), patch.profile);
               }
               routes[i] = nr;
-              return { enabled: f.enabled, totalCap: f.totalCap, totalCapAuto: f.totalCapAuto, routes: routes };
+              return Object.assign({}, f, { routes: routes });
             });
           }
 
@@ -267,7 +267,7 @@ window.__ModuleLoader__.load(
               }
               var prof = Object.assign({}, (routes[i].profile || {}), { [field]: value });
               routes[i] = Object.assign({}, routes[i], { profile: prof });
-              return { enabled: f.enabled, totalCap: f.totalCap, totalCapAuto: f.totalCapAuto, routes: routes };
+              return Object.assign({}, f, { routes: routes });
             });
           }
 
@@ -276,7 +276,7 @@ window.__ModuleLoader__.load(
             setFormVal(function (f) {
               var routes = f.routes.slice();
               routes.push({ provider: '', model: '', cap: 1, tier: '', maxThinking: '', profile: emptyProfile() });
-              return { enabled: f.enabled, totalCap: f.totalCap, totalCapAuto: f.totalCapAuto, routes: routes };
+              return Object.assign({}, f, { routes: routes });
             });
             setOpenVal(function (o) { var n = Object.assign({}, o); n[idx] = true; return n; });
           }
@@ -290,7 +290,7 @@ window.__ModuleLoader__.load(
             setFormVal(function (f) {
               var routes = f.routes.slice();
               routes.splice(i, 1);
-              return { enabled: f.enabled, totalCap: f.totalCap, totalCapAuto: f.totalCapAuto, routes: routes };
+              return Object.assign({}, f, { routes: routes });
             });
           }
 
@@ -353,21 +353,50 @@ window.__ModuleLoader__.load(
             var f = formRef.current;
             if (f && f.state && f.state.status === 'ready' && typeof f.mutate === 'function') {
               // Standard path: atomic volatile write to our own entry.
-              var cur = f.state.value || {};
-              var ops = [
-                { op: 'set', path: ['enabled'], value: patch.enabled === true },
-                { op: 'set', path: ['totalCap'], value: patch.totalCap },
-                { op: 'set', path: ['totalCapAuto'], value: patch.totalCapAuto === true },
-                { op: 'set', path: ['queueMaxWaitSec'], value: typeof cur.queueMaxWaitSec === 'number' ? cur.queueMaxWaitSec : 300 },
-                { op: 'set', path: ['queueMaxLen'], value: Number.isInteger(cur.queueMaxLen) ? cur.queueMaxLen : 20 },
-                { op: 'set', path: ['routes'], value: patch.routes }
-              ];
-              // Add auto-sync options
-              if (patch.autoSyncEnabled !== undefined) ops.push({ op: 'set', path: ['autoSyncEnabled'], value: patch.autoSyncEnabled === true });
-              if (patch.autoSyncIntervalSec !== undefined) ops.push({ op: 'set', path: ['autoSyncIntervalSec'], value: patch.autoSyncIntervalSec });
-              if (patch.autoSyncFilterRemoved !== undefined) ops.push({ op: 'set', path: ['autoSyncFilterRemoved'], value: patch.autoSyncFilterRemoved === true });
-              if (patch.autoSyncAddNew !== undefined) ops.push({ op: 'set', path: ['autoSyncAddNew'], value: patch.autoSyncAddNew === true });
-              f.mutate(ops, f.state.revision)
+              // mutate() is revision-checked: after a long edit the entry
+              // may have moved (auto-sync write, boot migration, another
+              // settings surface), and the stale-revision write is
+              // rejected — the save appeared to fail after 30s+ of work.
+              // Retry ONCE against the freshest form snapshot instead of
+              // dropping the user's edits on the floor.
+              function buildOps(cur) {
+                var ops = [
+                  { op: 'set', path: ['enabled'], value: patch.enabled === true },
+                  { op: 'set', path: ['totalCap'], value: patch.totalCap },
+                  { op: 'set', path: ['totalCapAuto'], value: patch.totalCapAuto === true },
+                  { op: 'set', path: ['queueMaxWaitSec'], value: typeof cur.queueMaxWaitSec === 'number' ? cur.queueMaxWaitSec : 300 },
+                  { op: 'set', path: ['queueMaxLen'], value: Number.isInteger(cur.queueMaxLen) ? cur.queueMaxLen : 20 },
+                  { op: 'set', path: ['routes'], value: patch.routes }
+                ];
+                // Add auto-sync options
+                if (patch.autoSyncEnabled !== undefined) ops.push({ op: 'set', path: ['autoSyncEnabled'], value: patch.autoSyncEnabled === true });
+                if (patch.autoSyncIntervalSec !== undefined) ops.push({ op: 'set', path: ['autoSyncIntervalSec'], value: patch.autoSyncIntervalSec });
+                if (patch.autoSyncFilterRemoved !== undefined) ops.push({ op: 'set', path: ['autoSyncFilterRemoved'], value: patch.autoSyncFilterRemoved === true });
+                if (patch.autoSyncAddNew !== undefined) ops.push({ op: 'set', path: ['autoSyncAddNew'], value: patch.autoSyncAddNew === true });
+                return ops;
+              }
+              function attemptMutate(retried) {
+                var fcur = formRef.current;
+                if (!fcur || !fcur.state || fcur.state.status !== 'ready' || typeof fcur.mutate !== 'function') {
+                  return Promise.reject(new Error('settings form not ready'));
+                }
+                var rev = fcur.state.revision;
+                return fcur.mutate(buildOps(fcur.state.value || {}), rev).then(function (ok) {
+                  if (ok === true) return true;
+                  var fresh = formRef.current;
+                  if (!retried && fresh && fresh.state && fresh.state.revision !== rev && typeof fresh.mutate === 'function') {
+                    return attemptMutate(true);
+                  }
+                  return false;
+                }).catch(function (e) {
+                  var fresh2 = formRef.current;
+                  if (!retried && fresh2 && fresh2.state && fresh2.state.revision !== rev && typeof fresh2.mutate === 'function') {
+                    return attemptMutate(true);
+                  }
+                  throw e;
+                });
+              }
+              attemptMutate(false)
                 .then(function (ok) {
                   if (ok === true) { refresh(); } else { setLastErrorVal('settings rejected the write'); }
                 })

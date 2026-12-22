@@ -72,7 +72,7 @@
         };
         const verr = validateConfig(next);
         if (verr) return { ok: false, error: 'invalid config: ' + verr };
-        return writeConfig(next).then(function () {
+        return writeConfig(next, resolveConfigPath()).then(function () {
           config = next;
           enabled = (next.enabled === true);
           reason = enabled ? '' : 'disabled by configure';

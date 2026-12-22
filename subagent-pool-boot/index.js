@@ -11,7 +11,25 @@ export function apply(ctx, config) {
   // ---- log helper ----
   const log = function (m) { try { console.log(m); } catch (e) {} };
 
-  const CONFIG_PATH = '/mnt/f/ai/plugins/subagent_pool_config.json';
+  // Canonical config path: <profile>/config/subagent-pool-config.json,
+  // from the profileContext service ({ dir, name, home }) or the
+  // $DSH_PROFILE_DIR / $DSH_HOME+$DSH_PROFILE environment; the plugin-dir
+  // JSON is only a last-resort fallback. (Previously hardcoded to a
+  // drive-specific /mnt/f/... path that no longer exists.)
+  function resolveConfigPath() {
+    try {
+      var pc = (typeof ctx.get === 'function') ? ctx.get('profileContext') : null;
+      if (pc && pc.dir) return pathResolve(pathResolve(pc.dir, 'config'), 'subagent-pool-config.json');
+    } catch (e) {}
+    try {
+      if (typeof process !== 'undefined' && process.env) {
+        if (process.env.DSH_PROFILE_DIR) return pathResolve(pathResolve(process.env.DSH_PROFILE_DIR, 'config'), 'subagent-pool-config.json');
+        if (process.env.DSH_HOME && process.env.DSH_PROFILE) return pathResolve(pathResolve(pathResolve(process.env.DSH_HOME, 'profiles'), process.env.DSH_PROFILE, 'config'), 'subagent-pool-config.json');
+      }
+    } catch (e) {}
+    return pathResolve(new URL('.', import.meta.url).pathname, 'subagent_pool_config.json');
+  }
+  const CONFIG_PATH = resolveConfigPath();
   const NS_SELECTION = 'subagent-model-selection';
   const NS_DEFAULT = 'agent-default-model';
 

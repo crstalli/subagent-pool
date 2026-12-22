@@ -13,13 +13,12 @@
 //
 // After any edit to src/**, run `node build-pool.js --check` first (dry run),
 // then `node build-pool.js` to regenerate, and re-run the README §8 checklist.
-'use strict';
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
-const { execFileSync } = require('child_process');
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = path.resolve(__dirname, '..');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BUNDLES = [
   { parts: path.join(ROOT, 'src', 'host'), out: path.join(ROOT, 'dist', 'pool-host-v4.js') },
   { parts: path.join(ROOT, 'src', 'client'), out: path.join(ROOT, 'dist', 'pool-client-v5.js') },
@@ -27,10 +26,10 @@ const BUNDLES = [
 
 function sha256(s) { return crypto.createHash('sha256').update(s).digest('hex'); }
 function partFiles(dir) {
-  const abs = path.resolve(dir); if (path.isAbsolute(dir) && dir === path.resolve(__dirname, '../src/host')) {} return fs.readdirSync(abs).filter(f => /^\d{2}-.*\.js$/.test(f)).sort().map(f => path.join(abs, f));
+  return fs.readdirSync(dir)
     .filter(f => /^\d{2}-.*\.js$/.test(f))
     .sort()
-    .map(f => path.join(ROOT, dir, f));
+    .map(f => path.join(dir, f));
 }
 function build(b) {
   let out = '';
@@ -55,20 +54,29 @@ if (mode === '--list') {
 let fail = 0;
 for (const b of BUNDLES) {
   const { out, rows } = build(b);
-  const outPath = path.join(ROOT, b.out);
+  const outPath = b.out; // already absolute (path.join(ROOT, ...) above)
   if (mode === '--check') {
+    if (!fs.existsSync(outPath)) {
+      console.log('FAIL ' + outPath + ' missing (run `node build-pool.js` to build)');
+      fail = 1;
+      continue;
+    }
     const cur = fs.readFileSync(outPath, 'utf8');
     const ok = cur === out;
     console.log((ok ? 'OK  ' : 'FAIL') + ' ' + b.out +
       ' (sha256 ' + sha256(out).slice(0, 12) + ' vs ' + sha256(cur).slice(0, 12) + ', ' + out.length + 'B)');
     if (!ok) fail = 1;
   } else {
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
     fs.writeFileSync(outPath, out);
     try {
-      execFileSync(process.execPath, ['--check', outPath], { stdio: 'pipe' });
-      console.log('OK  ' + b.out + ' written (' + out.length + 'B, ' + rows.length + ' parts, node --check passed, sha256 ' + sha256(out).slice(0, 12) + ')');
+      // The bundles are dynamic-plugin bodies with a top-level `return`,
+      // so `node --check` (script scope) rejects them by construction.
+      // Parse inside a function scope instead — same grammar check.
+      new Function(out);
+      console.log('OK  ' + b.out + ' written (' + out.length + 'B, ' + rows.length + ' parts, parse check passed, sha256 ' + sha256(out).slice(0, 12) + ')');
     } catch (e) {
-      console.log('FAIL ' + b.out + ' node --check: ' + e.stderr.toString().split('\n').slice(0, 4).join(' '));
+      console.log('FAIL ' + b.out + ' parse check: ' + (e && e.message ? e.message : String(e)));
       fail = 1;
     }
   }

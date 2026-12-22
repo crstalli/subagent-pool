@@ -8,7 +8,7 @@
 // is soft, a documented race window remains. Config v3 adds optional
 // queueMaxWaitSec / queueMaxLen; v1/v2 configs load unchanged.
 // Queue state lives in process memory only (lost on restart); config
-// + profiles persist on the F drive.
+// persists at <profile>/config/subagent-pool-config.json.
 return {
   apply(ctx) {
     // ---- services (all optional; degrade gracefully) ----
@@ -22,7 +22,26 @@ return {
     // builtins are bare free vars in the sandbox (ctx is the apply param)
     const log = function (m) { try { console.log(m); } catch (e) {} };
 
-    const CONFIG_PATH = '/mnt/f/ai/plugins/subagent_pool_config.json';
+    // Canonical config path: <profile>/config/subagent-pool-config.json.
+    // Current DSH exposes the booted profile via the `profileContext`
+    // service ({ dir, name, home }); older builds exposed a `profiles`
+    // service with getActive(). Try both; if neither resolves, config is
+    // unavailable rather than guessing a drive-specific absolute path
+    // (the previous hardcoded /mnt/f/... path silently lost the pool
+    // when the workspace moved drives).
+    function resolveConfigPath() {
+      try {
+        var pc = (typeof ctx.get === 'function') ? ctx.get('profileContext') : null;
+        if (pc && pc.dir) return pc.dir + '/config/subagent-pool-config.json';
+      } catch (e) {}
+      try {
+        var pr = (typeof ctx.get === 'function') ? ctx.get('profiles') : null;
+        var ap = pr && typeof pr.getActive === 'function' ? pr.getActive() : null;
+        if (ap && ap.dir) return ap.dir + '/config/subagent-pool-config.json';
+      } catch (e) {}
+      return null;
+    }
+    const CONFIG_PATH = resolveConfigPath();
     const NS_SELECTION = 'subagent-model-selection';
     const NS_DEFAULT = 'agent-default-model';
 
@@ -109,9 +128,15 @@ return {
     }
 
     // ---- fs load / write ----
-    function loadConfig() {
+    // The config path is resolved from the DSH profile context in
+    // 02-apply-services.js (resolveConfigPath) and passed in by boot()
+    // (12-boot.js); it defaults to the apply-scope CONFIG_PATH resolved
+    // there. A null path means no profile context was available.
+    function loadConfig(configPath) {
+      var cfgPath = (configPath !== undefined && configPath !== null) ? configPath : CONFIG_PATH;
+      if (!cfgPath) return Promise.resolve({ config: null, enabled: false, reason: 'pool config path unavailable (no DSH profile context)' });
       if (!fs) return Promise.resolve({ config: null, enabled: false, reason: 'fs service unavailable' });
-      return fs.resolve(CONFIG_PATH).then(function (t) { return fs.readText(t); }).then(function (content) {
+      return fs.resolve(cfgPath).then(function (t) { return fs.readText(t); }).then(function (content) {
         let cfg;
         try { cfg = JSON.parse(content); } catch (e) { return { config: null, enabled: false, reason: 'config is not valid JSON' }; }
         const verr = validateConfig(cfg);
@@ -119,13 +144,28 @@ return {
         if (cfg.enabled !== true) return { config: cfg, enabled: false, reason: 'config enabled is not true' };
         return { config: cfg, enabled: true, reason: '' };
       }).catch(function () {
-        return { config: null, enabled: false, reason: 'config not found/unreadable: ' + CONFIG_PATH };
+        return { config: null, enabled: false, reason: 'config not found/unreadable: ' + cfgPath };
       });
     }
-    function writeConfig(cfg) {
+    function writeConfig(cfg, configPath) {
+      var cfgPath = (configPath !== undefined && configPath !== null) ? configPath : CONFIG_PATH;
+      if (!cfgPath) return Promise.reject(new Error('pool config path unavailable (no DSH profile context)'));
       if (!fs) return Promise.reject(new Error('fs service unavailable'));
+      // Persist only the schema fields: strip runtime route annotations
+      // (running/idle) so status-shaped objects never become config.
+      var clean = Object.assign({}, cfg);
+      if (Array.isArray(cfg.routes)) {
+        clean.routes = cfg.routes.map(function (r) {
+          if (!r || typeof r !== 'object') return r;
+          var out = { provider: r.provider, model: r.model, cap: r.cap };
+          if (r.tier !== undefined) out.tier = r.tier;
+          if (r.maxThinking !== undefined) out.maxThinking = r.maxThinking;
+          if (r.profile !== undefined) out.profile = r.profile;
+          return out;
+        });
+      }
       // omitting `expected` => unconditional atomic create-or-overwrite
-      return fs.resolve(CONFIG_PATH).then(function (t) { return fs.writeText(t, JSON.stringify(cfg, null, 2)); });
+      return fs.resolve(cfgPath).then(function (t) { return fs.writeText(t, JSON.stringify(clean, null, 2)); });
     }
 
     // ---- accounting ----
@@ -428,7 +468,7 @@ return {
 
     // ---- boot ----
     function boot() {
-      return loadConfig().then(function (res) {
+      return loadConfig(resolveConfigPath()).then(function (res) {
         config = res.config;
         enabled = res.enabled;
         reason = res.reason;
@@ -588,7 +628,7 @@ return {
         };
         const verr = validateConfig(next);
         if (verr) return { ok: false, error: 'invalid config: ' + verr };
-        return writeConfig(next).then(function () {
+        return writeConfig(next, resolveConfigPath()).then(function () {
           config = next;
           enabled = (next.enabled === true);
           reason = enabled ? '' : 'disabled by configure';
