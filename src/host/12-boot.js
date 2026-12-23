@@ -1,6 +1,6 @@
     // ---- boot ----
     function boot() {
-      return loadConfig().then(function (res) {
+      return loadConfig(resolveConfigPath()).then(function (res) {
         config = res.config;
         enabled = res.enabled;
         reason = res.reason;

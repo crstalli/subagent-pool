@@ -36,9 +36,15 @@
     }
 
     // ---- fs load / write ----
-    function loadConfig() {
+    // The config path is resolved from the DSH profile context in
+    // 02-apply-services.js (resolveConfigPath) and passed in by boot()
+    // (12-boot.js); it defaults to the apply-scope CONFIG_PATH resolved
+    // there. A null path means no profile context was available.
+    function loadConfig(configPath) {
+      var cfgPath = (configPath !== undefined && configPath !== null) ? configPath : CONFIG_PATH;
+      if (!cfgPath) return Promise.resolve({ config: null, enabled: false, reason: 'pool config path unavailable (no DSH profile context)' });
       if (!fs) return Promise.resolve({ config: null, enabled: false, reason: 'fs service unavailable' });
-      return fs.resolve(CONFIG_PATH).then(function (t) { return fs.readText(t); }).then(function (content) {
+      return fs.resolve(cfgPath).then(function (t) { return fs.readText(t); }).then(function (content) {
         let cfg;
         try { cfg = JSON.parse(content); } catch (e) { return { config: null, enabled: false, reason: 'config is not valid JSON' }; }
         const verr = validateConfig(cfg);
@@ -46,12 +52,27 @@
         if (cfg.enabled !== true) return { config: cfg, enabled: false, reason: 'config enabled is not true' };
         return { config: cfg, enabled: true, reason: '' };
       }).catch(function () {
-        return { config: null, enabled: false, reason: 'config not found/unreadable: ' + CONFIG_PATH };
+        return { config: null, enabled: false, reason: 'config not found/unreadable: ' + cfgPath };
       });
     }
-    function writeConfig(cfg) {
+    function writeConfig(cfg, configPath) {
+      var cfgPath = (configPath !== undefined && configPath !== null) ? configPath : CONFIG_PATH;
+      if (!cfgPath) return Promise.reject(new Error('pool config path unavailable (no DSH profile context)'));
       if (!fs) return Promise.reject(new Error('fs service unavailable'));
+      // Persist only the schema fields: strip runtime route annotations
+      // (running/idle) so status-shaped objects never become config.
+      var clean = Object.assign({}, cfg);
+      if (Array.isArray(cfg.routes)) {
+        clean.routes = cfg.routes.map(function (r) {
+          if (!r || typeof r !== 'object') return r;
+          var out = { provider: r.provider, model: r.model, cap: r.cap };
+          if (r.tier !== undefined) out.tier = r.tier;
+          if (r.maxThinking !== undefined) out.maxThinking = r.maxThinking;
+          if (r.profile !== undefined) out.profile = r.profile;
+          return out;
+        });
+      }
       // omitting `expected` => unconditional atomic create-or-overwrite
-      return fs.resolve(CONFIG_PATH).then(function (t) { return fs.writeText(t, JSON.stringify(cfg, null, 2)); });
+      return fs.resolve(cfgPath).then(function (t) { return fs.writeText(t, JSON.stringify(clean, null, 2)); });
     }
 

@@ -11,7 +11,26 @@ return {
     // builtins are bare free vars in the sandbox (ctx is the apply param)
     const log = function (m) { try { console.log(m); } catch (e) {} };
 
-    const CONFIG_PATH = '/mnt/f/ai/plugins/subagent_pool_config.json';
+    // Canonical config path: <profile>/config/subagent-pool-config.json.
+    // Current DSH exposes the booted profile via the `profileContext`
+    // service ({ dir, name, home }); older builds exposed a `profiles`
+    // service with getActive(). Try both; if neither resolves, config is
+    // unavailable rather than guessing a drive-specific absolute path
+    // (the previous hardcoded /mnt/f/... path silently lost the pool
+    // when the workspace moved drives).
+    function resolveConfigPath() {
+      try {
+        var pc = (typeof ctx.get === 'function') ? ctx.get('profileContext') : null;
+        if (pc && pc.dir) return pc.dir + '/config/subagent-pool-config.json';
+      } catch (e) {}
+      try {
+        var pr = (typeof ctx.get === 'function') ? ctx.get('profiles') : null;
+        var ap = pr && typeof pr.getActive === 'function' ? pr.getActive() : null;
+        if (ap && ap.dir) return ap.dir + '/config/subagent-pool-config.json';
+      } catch (e) {}
+      return null;
+    }
+    const CONFIG_PATH = resolveConfigPath();
     const NS_SELECTION = 'subagent-model-selection';
     const NS_DEFAULT = 'agent-default-model';
 

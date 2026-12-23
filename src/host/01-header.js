@@ -8,4 +8,4 @@
 // is soft, a documented race window remains. Config v3 adds optional
 // queueMaxWaitSec / queueMaxLen; v1/v2 configs load unchanged.
 // Queue state lives in process memory only (lost on restart); config
-// + profiles persist on the F drive.
+// persists at <profile>/config/subagent-pool-config.json.

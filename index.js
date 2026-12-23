@@ -14,9 +14,11 @@ export const inject = ['webServer', 'tools'];
 // Settings GUI / `settings.update('subagent-pool', patch)`, and (c) shows up
 // in the plugin manager's configure views. All top-level fields are volatile,
 // so settings.update() applies them live without a plugin reload; the pool
-// reads them via .get() (see readLive below). subagent_pool_config.json stays
-// as a persistence mirror written by the /configure endpoint and imported at
-// boot when present.
+// reads them via settings.describe() (see readLive below). The canonical
+// on-disk config is <profile>/config/subagent-pool-config.json (see
+// resolveConfigPath): written by the /configure endpoint and imported at
+// boot. The plugin-dir subagent_pool_config.json is a read-only legacy
+// fallback, migrated into the profile file on first successful load.
 const RouteProfileSchema = Schema.object({
   thinking: Schema.string().default(''),
   speed: Schema.string().default(''),
@@ -56,8 +58,15 @@ export function apply(ctx, config) {
   // ---- log helper ----
   const log = function (m) { try { console.log(m); } catch (e) {} };
 
-  // Config path: try profile-level storage first (new), fall back to plugin dir (legacy)
-  let CONFIG_PATH = null; // Will be set after ctx.get('profiles') is available
+  // Canonical config path: <profile>/config/subagent-pool-config.json,
+  // resolved by resolveConfigPath() below (profileContext dir, then the
+  // DSH_PROFILE_DIR / $DSH_HOME+$DSH_PROFILE environment, then legacy).
+  // There is NO `profiles` service in current DSH (profiles.getActive()
+  // does not exist): injecting it never fires, which is why every write
+  // used to fall back to the plugin-dir legacy file inside node_modules —
+  // a path any reinstall silently resets to the shipped routes.
+  let profileCtx = null; // filled by the profileContext inject (or ctx.get)
+  let profileConfigPath = null; // cached once a profile-derived path resolves
   const LEGACY_CONFIG_PATH = pathResolve(new URL('.', import.meta.url).pathname, 'subagent_pool_config.json');
   // Registered by @deepseek-ai/dsh-tool-subagent (model-selection-settings.js
   // exports name = 'subagent-model-selection-settings'); settings.update() takes
@@ -68,6 +77,10 @@ export function apply(ctx, config) {
 
   // Track auto-sync state
   let autoSyncHandle = null;
+  // Signature of the last allowedModels list pushed to all sessions, so a
+  // save whose routes did not change does not re-append a policy event to
+  // every session (serial drvfs appends are what made saves hang ~30s+).
+  let lastSyncedSig = null;
 
   // Canonical thinking-effort ladder
   const EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -82,7 +95,6 @@ export function apply(ctx, config) {
   let reason = 'starting';
   const tracked = new Map();
   let sessions = null;
-  let profiles = null;
 
   // Live Config-entry handle (exported `Config` above). Volatile fields arrive
   // as Volatile handles with .get(); plain values are used as-is. `cs()` is the
@@ -199,16 +211,24 @@ export function apply(ctx, config) {
     }
   }
 
-  async function syncAllSessions(allowedModels) {
+  async function syncAllSessions(allowedModels, opts) {
     if (!Array.isArray(allowedModels) || allowedModels.length === 0) return { synced: 0, skipped: 0, errors: 0 };
-    if (!sessions) { log('pool: sync-all skipped — sessions service unavailable'); return { synced: 0, skipped: 0, errors: 0 }; }
+    // Dedupe: boot, cs() adoptions and /configure can all request the same
+    // push back-to-back. The loop below awaits a session-log append per
+    // session; repeating it for an unchanged list is pure latency (and,
+    // when awaited by /configure, is what made UI saves hang for 30s+).
+    // Explicit manual syncs (POST /sync-all) pass { force: true }.
+    var sig = JSON.stringify(allowedModels);
+    if (!(opts && opts.force) && sig === lastSyncedSig) return { synced: 0, skipped: 0, errors: 0, deduped: true };
+    lastSyncedSig = sig;
+    if (!sessions) { log('pool: sync-all skipped — sessions service unavailable'); lastSyncedSig = null; return { synced: 0, skipped: 0, errors: 0 }; }
     var archivedIds = [];
     try {
       if (workspaceRegistry && workspaceRegistry.archivedSessionIds) archivedIds = workspaceRegistry.archivedSessionIds;
     } catch (e) {}
     var list;
-    try { list = sessions.list(); } catch (e) { log('pool: sync-all failed to list sessions: ' + e); return { synced: 0, skipped: 0, errors: 1 }; }
-    if (!Array.isArray(list)) return { synced: 0, skipped: 0, errors: 0 };
+    try { list = sessions.list(); } catch (e) { log('pool: sync-all failed to list sessions: ' + e); lastSyncedSig = null; return { synced: 0, skipped: 0, errors: 1 }; }
+    if (!Array.isArray(list)) { lastSyncedSig = null; return { synced: 0, skipped: 0, errors: 0 }; }
     var synced = 0, skipped = 0, errors = 0;
     for (var i = 0; i < list.length; i++) {
       var session = list[i];
@@ -229,6 +249,7 @@ export function apply(ctx, config) {
         log('pool: sync-all append failed for ' + session.id + ': ' + (e && e.message ? e.message : String(e)));
       }
     }
+    if (errors > 0) lastSyncedSig = null; // allow the next caller to retry the push
     log('pool: sync-all complete — synced=' + synced + ' skipped=' + skipped + ' errors=' + errors);
     return { synced: synced, skipped: skipped, errors: errors };
   }
@@ -280,8 +301,11 @@ export function apply(ctx, config) {
   // ---- default route (leaf reads only) ----
   function defaultRoute() {
     try {
-      if (settings) {
-        const v = settings.get(NS_DEFAULT);
+      if (settings && typeof settings.describe === 'function') {
+        // settings.get() does not exist (same trap readLive was fixed for);
+        // the default-model entry is read through describe().
+        const desc = settings.describe().find(r => r.ns === NS_DEFAULT);
+        const v = desc && desc.value;
         if (v && v.provider && v.model) return { provider: v.provider, model: v.model };
       }
     } catch (e) {}
@@ -332,78 +356,171 @@ export function apply(ctx, config) {
   }
 
   // ---- fs load / write (via node:fs/promises, not the dsh fs service) ----
-  
-  // Resolve config path: prefer profile-level, fall back to legacy plugin dir
-  async function resolveConfigPath() {
-    // Profile-level storage whenever the profile dir is known. The existence
-    // check this used to do made the profile path unreachable: the file only
-    // ever existed after a write, so every write went to the plugin
-    // directory inside node_modules — which any `pnpm install` / plugin
-    // reinstall replaces, silently reverting the pool to the shipped routes.
-    // writeConfig() creates the directory (mkdir recursive), so preferring the
-    // profile path unconditionally is safe; loadConfig() still falls back to
-    // the legacy file for reads when the profile-level one is absent.
-    if (profiles) {
-      try {
-        const activeProfile = profiles.getActive?.();
-        if (activeProfile && activeProfile.dir) {
-          return pathResolve(pathResolve(activeProfile.dir, 'config'), 'subagent-pool-config.json');
-        }
-      } catch (e) {
-        // Fall through to legacy path
+
+  function envValue(name) {
+    // Prefer the launcher's immutable launch-environment snapshot; fall
+    // back to process.env for compositions booted without one (tests).
+    try {
+      var snap = null;
+      try { snap = ctx.get('launchEnvironment'); } catch (e) {}
+      if (!snap && ctx.launchEnvironment) snap = ctx.launchEnvironment;
+      if (snap && typeof snap.get === 'function') {
+        var entry = snap.get(name);
+        if (entry && typeof entry.value === 'string' && entry.value) return entry.value;
       }
+    } catch (e) {}
+    try {
+      if (typeof process !== 'undefined' && process.env && process.env[name]) return process.env[name];
+    } catch (e) {}
+    return null;
+  }
+
+  // Resolve the canonical config path:
+  //   <profileDir>/config/subagent-pool-config.json
+  // Profile dir sources, most authoritative first:
+  //   1. profileContext service ({ dir, name, home }) — the booted profile.
+  //   2. $DSH_PROFILE_DIR environment (launch snapshot, then process.env).
+  //   3. $DSH_HOME/profiles/$DSH_PROFILE environment.
+  //   4. profileContext.home + profileContext.name (same object as 1).
+  // Only when none resolves do we fall back to the legacy plugin-dir file.
+  // The old code injected a `profiles` service that does not exist in
+  // current DSH, so resolution always fell through to the legacy path
+  // inside node_modules — which any reinstall silently resets.
+  function resolveConfigPath() {
+    if (profileConfigPath) return profileConfigPath;
+    var dir = null;
+    try {
+      if (!profileCtx) { try { profileCtx = ctx.get('profileContext'); } catch (e) {} }
+      if (profileCtx && profileCtx.dir) dir = profileCtx.dir;
+    } catch (e) {}
+    if (!dir) dir = envValue('DSH_PROFILE_DIR');
+    if (!dir) {
+      var dshHome = envValue('DSH_HOME');
+      var profileName = envValue('DSH_PROFILE');
+      if (dshHome && profileName) dir = pathResolve(dshHome, 'profiles', profileName);
     }
-    // Fall back to legacy plugin directory for backwards compatibility
-    return LEGACY_CONFIG_PATH;
+    if (!dir && profileCtx) {
+      try {
+        if (profileCtx.home && profileCtx.name) dir = pathResolve(profileCtx.home, 'profiles', profileCtx.name);
+      } catch (e) {}
+    }
+    if (!dir) return LEGACY_CONFIG_PATH; // not cached: a later inject may still resolve
+    profileConfigPath = pathResolve(pathResolve(dir, 'config'), 'subagent-pool-config.json');
+    return profileConfigPath;
+  }
+
+  // Strip runtime-only fields (running/idle counts that status payloads
+  // attach to routes) and anything outside the persisted schema, so a
+  // status-shaped object can never be written back as config.
+  function sanitizeConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object') return cfg;
+    var clean = {
+      version: 3,
+      enabled: cfg.enabled === true,
+      totalCap: cfg.totalCap,
+      totalCapAuto: cfg.totalCapAuto === true,
+      queueMaxWaitSec: cfg.queueMaxWaitSec,
+      queueMaxLen: cfg.queueMaxLen,
+      routes: Array.isArray(cfg.routes) ? cfg.routes.map(function (r) {
+        if (!r || typeof r !== 'object') return r;
+        var p = (r.profile && typeof r.profile === 'object') ? r.profile : {};
+        return {
+          provider: r.provider,
+          model: r.model,
+          cap: r.cap,
+          tier: typeof r.tier === 'string' ? r.tier : '',
+          maxThinking: typeof r.maxThinking === 'string' ? r.maxThinking : '',
+          profile: {
+            thinking: typeof p.thinking === 'string' ? p.thinking : '',
+            speed: typeof p.speed === 'string' ? p.speed : '',
+            instructions: typeof p.instructions === 'string' ? p.instructions : '',
+            bestFor: typeof p.bestFor === 'string' ? p.bestFor : '',
+            avoidFor: typeof p.avoidFor === 'string' ? p.avoidFor : '',
+            notes: typeof p.notes === 'string' ? p.notes : ''
+          }
+        };
+      }) : cfg.routes,
+      autoSyncEnabled: cfg.autoSyncEnabled === true,
+      autoSyncIntervalSec: cfg.autoSyncIntervalSec,
+      autoSyncFilterRemoved: cfg.autoSyncFilterRemoved !== false,
+      autoSyncAddNew: cfg.autoSyncAddNew === true
+    };
+    return clean;
+  }
+
+  async function writeConfigFile(fsP, target, cfg) {
+    var dir = pathResolve(target, '..');
+    try { await fsP.mkdir(dir, { recursive: true }); } catch (e) {}
+    var body = JSON.stringify(sanitizeConfig(cfg), null, 2);
+    // Write-then-rename so an interrupted save can never leave a torn
+    // config file behind (the profile patch file has shown exactly such
+    // leftover .tmp artifacts under write contention on drvfs).
+    var tmpPath = target + '.tmp-' + process.pid + '-' + Date.now();
+    try {
+      await fsP.writeFile(tmpPath, body, { encoding: 'utf8' });
+      await fsP.rename(tmpPath, target);
+    } catch (e) {
+      try { await fsP.unlink(tmpPath); } catch (ignored) {}
+      await fsP.writeFile(target, body, { encoding: 'utf8' });
+    }
   }
 
   async function loadConfig() {
     return fsPromises.then(async (fsP) => {
-      let resolvedPath;
-      try {
-        resolvedPath = await resolveConfigPath();
-      } catch (e) {
-        resolvedPath = LEGACY_CONFIG_PATH;
-      }
-      
-      // Try resolved path, then legacy path
-      try {
-        const content = await fsP.readFile(resolvedPath, 'utf8');
-        let cfg;
-        try { cfg = JSON.parse(content); } catch (e) { return { config: null, enabled: false, reason: 'config is not valid JSON' }; }
-        const verr = validateConfig(cfg);
-        if (verr) return { config: null, enabled: false, reason: 'config invalid: ' + verr };
-        if (cfg.enabled !== true) return { config: cfg, enabled: false, reason: 'config enabled is not true' };
-        return { config: cfg, enabled: true, reason: '' };
-      } catch (e) {
-        // Try legacy path as fallback
+      var profilePath = resolveConfigPath();
+      var candidates = [];
+      var seenPaths = new Set();
+      [profilePath, LEGACY_CONFIG_PATH].forEach(function (p) {
+        if (p && !seenPaths.has(p)) { seenPaths.add(p); candidates.push(p); }
+      });
+      var best = null; // { cfg, mtimeMs, path } — newest valid file wins
+      var profileInvalid = null; // { reason, mtimeMs } — profile file exists but unusable
+      for (var i = 0; i < candidates.length; i++) {
+        var p = candidates[i];
+        var content, stat;
         try {
-          const content = await fsP.readFile(LEGACY_CONFIG_PATH, 'utf8');
-          let cfg;
-          try { cfg = JSON.parse(content); } catch (e) { return { config: null, enabled: false, reason: 'config is not valid JSON' }; }
-          const verr = validateConfig(cfg);
-          if (verr) return { config: null, enabled: false, reason: 'config invalid: ' + verr };
-          if (cfg.enabled !== true) return { config: cfg, enabled: false, reason: 'config enabled is not true' };
-          // Migrate: write to profile location
-          try {
-            await fsP.writeFile(LEGACY_CONFIG_PATH, JSON.stringify(cfg, null, 2), { encoding: 'utf8' });
-          } catch (migrateErr) {}
-          return { config: cfg, enabled: true, reason: '' };
-        } catch (e2) {
-          return { config: null, enabled: false, reason: 'config not found in profile or legacy location' };
+          content = await fsP.readFile(p, 'utf8');
+          try { stat = await fsP.stat(p); } catch (e) { stat = null; }
+        } catch (e) { continue; }
+        var mtimeMs = stat && typeof stat.mtimeMs === 'number' ? stat.mtimeMs : 0;
+        var cfg;
+        try { cfg = JSON.parse(content); } catch (e) {
+          if (p === profilePath) profileInvalid = { reason: 'config is not valid JSON: ' + p, mtimeMs: mtimeMs };
+          continue;
         }
+        cfg = sanitizeConfig(cfg);
+        var verr = validateConfig(cfg);
+        if (verr) {
+          if (p === profilePath) profileInvalid = { reason: 'config invalid (' + p + '): ' + verr, mtimeMs: mtimeMs };
+          continue;
+        }
+        if (!best || mtimeMs > best.mtimeMs) best = { cfg: cfg, mtimeMs: mtimeMs, path: p };
       }
+      // Cutover rule: while both files exist, the newest valid one wins —
+      // this keeps a stale profile file from clobbering today's live
+      // legacy/entry state on the first boot of this build. Every save
+      // writes ONLY the profile file, so after cutover it is always the
+      // newest and this rule becomes a no-op. A profile file that exists
+      // but is invalid wins over older files (visible failure > silently
+      // resurrecting stale routes), unless a valid file is newer.
+      if (!best || (profileInvalid && profileInvalid.mtimeMs >= best.mtimeMs)) {
+        if (profileInvalid) return { config: null, enabled: false, reason: profileInvalid.reason };
+        return { config: null, enabled: false, reason: 'config not found in profile or legacy location' };
+      }
+      var cfg = best.cfg;
+      // Canonicalize into the profile file (the previous migration wrote
+      // the legacy file back onto itself and never reached the profile).
+      if (best.path !== profilePath) {
+        try { await writeConfigFile(fsP, profilePath, cfg); } catch (migrateErr) {}
+      }
+      if (cfg.enabled !== true) return { config: cfg, enabled: false, reason: 'config enabled is not true' };
+      return { config: cfg, enabled: true, reason: '' };
     });
   }
 
   async function writeConfig(cfg) {
     return fsPromises.then(async (fsP) => {
-      const resolved = await resolveConfigPath();
-      const dir = pathResolve(resolved, '..');
-      try {
-        await fsP.mkdir(dir, { recursive: true });
-      } catch (e) {}
-      return fsP.writeFile(resolved, JSON.stringify(cfg, null, 2), { encoding: 'utf8' });
+      return writeConfigFile(fsP, resolveConfigPath(), cfg);
     });
   }
 
@@ -1424,7 +1541,7 @@ export function apply(ctx, config) {
             .filter(function (r) { return r.cap > 0; })
             .map(function (r) { return { provider: r.provider, model: r.model }; });
           if (allowedModels.length === 0) { send(res, 200, { ok: false, error: 'no active routes' }); return; }
-          var result = await syncAllSessions(allowedModels);
+          var result = await syncAllSessions(allowedModels, { force: true });
           send(res, 200, { ok: true, allowedModels, sync: result });
         } catch (e) {
           send(res, 200, { ok: false, error: 'sync-all failed: ' + (e && e.message ? e.message : String(e)) });
@@ -1561,19 +1678,24 @@ export function apply(ctx, config) {
           if (!enabled) flushQueue('disabled while request was waiting in the queue.');
           // Propagate the new allowedModels to all live, agent-available, non-archived
           // sessions so pool changes take effect immediately without a restart.
+          // Fire-and-forget: the config is already persisted and adopted
+          // above, so the response must NOT wait on a serial session-log
+          // append per session — on drvfs that took 30s+ with many
+          // sessions, leaving the UI stuck on "Saving…" until the user
+          // gave up and the edit appeared lost. Deduped inside
+          // syncAllSessions when the route list is unchanged.
           var syncAllowedModels = (next.routes || [])
             .filter(function (r) { return r && r.cap > 0 && r.provider && r.model; })
             .map(function (r) { return { provider: r.provider, model: r.model }; });
-          var syncResult = { synced: 0, skipped: 0, errors: 0 };
           if (syncAllowedModels.length > 0) {
-            try {
-              syncResult = await syncAllSessions(syncAllowedModels);
-            } catch (e) {
+            syncAllSessions(syncAllowedModels).then(function (r) {
+              log('pool: /configure session sync — synced=' + r.synced + ' skipped=' + r.skipped + ' errors=' + r.errors + (r.deduped ? ' (deduped)' : ''));
+            }).catch(function (e) {
               log('pool: sync-all failed: ' + (e && e.message ? e.message : String(e)));
-            }
+            });
           }
           var payload = statusPayload();
-          payload.sync = syncResult;
+          payload.sync = { pending: true };
           send(res, 200, { ok: true, status: payload });
         } catch (e) {
           send(res, 200, { ok: false, error: 'write failed: ' + (e && e.message ? e.message : String(e)) });
@@ -1640,8 +1762,14 @@ export function apply(ctx, config) {
     timer = scope.timer;
   });
 
-  ctx.inject(['profiles'], (scope) => {
-    profiles = scope.profiles;
+  // NOTE: there is no `profiles` service in current DSH — injecting it
+  // never fires (that dead inject is why the profile config path was
+  // unreachable). The booted profile's directory comes from
+  // profileContext ({ dir, name, home }); resolveConfigPath() also
+  // honours $DSH_PROFILE_DIR / $DSH_HOME+$DSH_PROFILE from the launch
+  // environment snapshot.
+  ctx.inject(['profileContext'], (scope) => {
+    profileCtx = scope.profileContext;
   });
 
   ctx.inject(['webServer'], (scope) => {
