@@ -107,7 +107,29 @@ export function apply(ctx, config) {
     return (typeof v.get === 'function') ? v.get() : v;
   }
   function field(f, dflt) { return fieldOf(liveCfg, f, dflt); }
+  // settings.describe() is EXPENSIVE: it re-projects every configurable
+  // profile entry on every call (schema.toJSON() x2, stringify, 3 form
+  // projections, secret-redaction scan per entry). cs() used to call it
+  // on every invocation (~50x per /status request), and the Settings
+  // card polls every 3s — that saturated the host while the card was
+  // open. Cache the fresh read briefly; adopt() and the settings
+  // service's own 'settings/document-updated' event invalidate it, and
+  // the TTL bounds staleness at 750ms regardless.
+  const LIVE_CACHE_MS = 750;
+  let liveCacheVal = null;
+  let liveCacheAt = 0;
+  let liveCacheSet = false;
+  function invalidateLiveCache() { liveCacheAt = 0; }
   function readLive() {
+    var now = Date.now();
+    if (liveCacheSet && now - liveCacheAt < LIVE_CACHE_MS) return liveCacheVal;
+    var v = readLiveFresh();
+    liveCacheVal = v;
+    liveCacheAt = now;
+    liveCacheSet = true;
+    return v;
+  }
+  function readLiveFresh() {
     if (!liveCfg) return null;
     // Prefer a FRESH read of this entry through the settings service. The
     // apply-time Volatile handles in liveCfg can freeze at an old snapshot
@@ -151,6 +173,11 @@ export function apply(ctx, config) {
   // Adopt a (validated) config as the running state.
   function adopt(cfg, opts) {
     configState = cfg;
+    // The adopted value is by definition the current live config; seed
+    // the describe() cache with it so the next cs() calls don't re-read.
+    liveCacheVal = cfg;
+    liveCacheAt = Date.now();
+    liveCacheSet = true;
     enabled = (cfg.enabled === true);
     reason = enabled ? '' : 'disabled by configure';
     if (!opts || opts.namespace !== false) {
@@ -257,8 +284,8 @@ export function apply(ctx, config) {
   // Effective global concurrency cap: in auto mode it is the sum of all
   // enabled route caps (min 1 so the pool stays valid when every route is
   // toggled off); otherwise the stored totalCap.
-  function effCap() {
-    const c = cs();
+  function effCap(cfgIn) {
+    const c = cfgIn || cs();
     if (c && c.totalCapAuto === true && Array.isArray(c.routes)) {
       let sum = 0;
       for (let i = 0; i < c.routes.length; i++) {
@@ -274,14 +301,16 @@ export function apply(ctx, config) {
   let queue = [];
   let nextQid = 1;
 
-  function queueMaxWaitMs() {
-    if (cs() && typeof cs().queueMaxWaitSec === 'number' && cs().queueMaxWaitSec >= 1)
-      return cs().queueMaxWaitSec * 1000;
+  function queueMaxWaitMs(cfgIn) {
+    const c = cfgIn || cs();
+    if (c && typeof c.queueMaxWaitSec === 'number' && c.queueMaxWaitSec >= 1)
+      return c.queueMaxWaitSec * 1000;
     return 300 * 1000;
   }
-  function queueMaxLen() {
-    if (cs() && Number.isInteger(cs().queueMaxLen) && cs().queueMaxLen >= 1)
-      return cs().queueMaxLen;
+  function queueMaxLen(cfgIn) {
+    const c = cfgIn || cs();
+    if (c && Number.isInteger(c.queueMaxLen) && c.queueMaxLen >= 1)
+      return c.queueMaxLen;
     return 20;
   }
 
@@ -843,19 +872,23 @@ export function apply(ctx, config) {
   function statusPayload() {
     try { reconcile(); } catch (e) {}
     const c = counts();
+    // Snapshot cs() ONCE: this runs on every 3s Settings poll, and each
+    // cs() used to re-run settings.describe() (the old code called cs()
+    // ~50x here, including once per route-loop iteration).
+    const cfg = cs();
     const out = { enabled: enabled };
-    if (cs() && Array.isArray(cs().routes)) {
-      out.totalCap = effCap();
-      out.totalCapAuto = cs().totalCapAuto === true;
-      out.totalCapStored = (typeof cs().totalCap === 'number') ? cs().totalCap : 2;
+    if (cfg && Array.isArray(cfg.routes)) {
+      out.totalCap = effCap(cfg);
+      out.totalCapAuto = cfg.totalCapAuto === true;
+      out.totalCapStored = (typeof cfg.totalCap === 'number') ? cfg.totalCap : 2;
       out.totalRunning = c.totalRunning;
-      out.routes = cs().routes.map(routeView);
+      out.routes = cfg.routes.map(routeView);
       // Tracked routes that no config row covers (spawns that bypassed the
       // guard, e.g. workflow-internal agent() calls): surface them so the
       // per-route lines sum to totalRunning instead of silently disagreeing.
       const cfgKeys = {};
-      for (let i = 0; i < cs().routes.length; i++) {
-        const r = cs().routes[i];
+      for (let i = 0; i < cfg.routes.length; i++) {
+        const r = cfg.routes[i];
         if (r && r.provider && r.model) cfgKeys[r.provider + '/' + r.model] = true;
       }
       const unconfigured = [];
@@ -866,8 +899,8 @@ export function apply(ctx, config) {
       if (unconfigured.length > 0) out.unconfigured = unconfigured;
       out.queue = {
         total: queue.length,
-        maxLen: queueMaxLen(),
-        maxWaitSec: Math.round(queueMaxWaitMs() / 1000),
+        maxLen: queueMaxLen(cfg),
+        maxWaitSec: Math.round(queueMaxWaitMs(cfg) / 1000),
         perRoute: {},
         waiting: []
       };
@@ -879,10 +912,10 @@ export function apply(ctx, config) {
       }
       // Add auto-sync status
       out.autoSync = {
-        enabled: cs().autoSyncEnabled === true,
-        intervalSec: cs().autoSyncIntervalSec || 300,
-        filterRemoved: cs().autoSyncFilterRemoved !== false,
-        addNew: cs().autoSyncAddNew === true
+        enabled: cfg.autoSyncEnabled === true,
+        intervalSec: cfg.autoSyncIntervalSec || 300,
+        filterRemoved: cfg.autoSyncFilterRemoved !== false,
+        addNew: cfg.autoSyncAddNew === true
       };
     }
     if (!enabled) out.inactiveReason = reason;
@@ -987,6 +1020,13 @@ export function apply(ctx, config) {
 
   // ---- register side effects (reversible via ctx.effect) ----
   function registerEffects() {
+    // The settings service emits this whenever any entry's revision
+    // moves (GUI form save, settings.update, ...). Drop the cached
+    // describe() read so the next cs() re-reads fresh state immediately
+    // instead of at TTL expiry.
+    try {
+      ctx.on('settings/document-updated', function () { invalidateLiveCache(); });
+    } catch (e) {}
     ctx.on('agent/created', onCreated);
     // After dsh-tool-subagent's own agent/created handler sets the initial policy
     // from the settings namespace, force the session's projection cell to match the

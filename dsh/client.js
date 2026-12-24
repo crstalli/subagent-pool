@@ -294,7 +294,14 @@ window.__ModuleLoader__.load(
             });
           }
 
+          // Poll guard: if a status fetch is still in flight (host busy
+          // or slow), skip this tick instead of piling up overlapping
+          // requests every 3s; also skip while the tab is hidden.
+          var refreshInFlightRef = React.useRef(false);
           function refresh() {
+            if (refreshInFlightRef.current) return Promise.resolve();
+            if (typeof document !== 'undefined' && document.hidden) return Promise.resolve();
+            refreshInFlightRef.current = true;
             return fetchJson('/subagent-pool/status')
               .then(function (s) {
                 setErrVal(null);
@@ -333,7 +340,8 @@ window.__ModuleLoader__.load(
               })
               .catch(function (e) {
                 setErrVal(e && e.message ? e.message : String(e));
-              });
+              })
+              .then(function () { refreshInFlightRef.current = false; });
           }
 
           function loadCatalog() {
